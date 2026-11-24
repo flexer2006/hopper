@@ -49,7 +49,7 @@ func TestMarshalParseEnqueueContract(t *testing.T) {
 func TestParseEnqueueRejectsUnknownAndInvalid(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
+	tests := [...]struct {
 		name string
 		body string
 		want error
@@ -164,7 +164,7 @@ func TestDLQKnownGhostMalformed(t *testing.T) {
 func TestParseDLQRejectsCrossShape(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
+	tests := [...]struct {
 		name string
 		body string
 	}{

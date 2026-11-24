@@ -13,11 +13,11 @@ import (
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/persist"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
 func BenchmarkInsert(b *testing.B) {
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 
@@ -32,7 +32,7 @@ func BenchmarkInsert(b *testing.B) {
 		err := st.Insert(ctx, enqueue.Record{
 			Payload:     payload,
 			ID:          fmt.Sprintf("%024x", i),
-			Target:      "https://example.invalid/hop16",
+			Target:      "https://example.invalid/webhook",
 			ProducerKey: fmt.Sprintf("k-%d", i),
 			RequestHash: fmt.Sprintf("%064x", i),
 			Type:        domain.TypeHTTPPost,
@@ -45,7 +45,7 @@ func BenchmarkInsert(b *testing.B) {
 }
 
 func BenchmarkInsertThenClaim(b *testing.B) {
-	st := persist.NewMemory(time.Now, 30*time.Second)
+	st := persistmem.New(time.Now, 30*time.Second)
 
 	payload := []byte(`{"pad":"` + repeatA(503) + `"}`)
 
@@ -59,7 +59,7 @@ func BenchmarkInsertThenClaim(b *testing.B) {
 		err := st.Insert(ctx, enqueue.Record{
 			Payload:     payload,
 			ID:          id,
-			Target:      "https://example.invalid/hop16",
+			Target:      "https://example.invalid/webhook",
 			ProducerKey: fmt.Sprintf("k-%d", i),
 			RequestHash: fmt.Sprintf("%064x", i),
 			Type:        domain.TypeHTTPPost,
@@ -75,19 +75,19 @@ func BenchmarkInsertThenClaim(b *testing.B) {
 	}
 }
 
-func TestHOP16DumpProfiles(t *testing.T) {
+func TestDumpPersistProfiles(t *testing.T) {
 	t.Parallel()
 
-	if os.Getenv("HOP16_PPROF") != "1" {
-		t.Skip("HOP16_PPROF not set")
+	if os.Getenv("HOPPER_PPROF") != "1" {
+		t.Skip("HOPPER_PPROF not set")
 	}
 
-	dir := os.Getenv("HOP16_PPROF_DIR")
+	dir := os.Getenv("HOPPER_PPROF_DIR")
 	if dir == "" {
-		t.Fatal("HOP16_PPROF_DIR required")
+		t.Fatal("HOPPER_PPROF_DIR required")
 	}
 
-	st := persist.NewMemory(time.Now, 30*time.Second)
+	st := persistmem.New(time.Now, 30*time.Second)
 
 	payload := []byte(`{"pad":"` + repeatA(503) + `"}`)
 
@@ -99,7 +99,7 @@ func TestHOP16DumpProfiles(t *testing.T) {
 		err := st.Insert(ctx, enqueue.Record{
 			Payload:     payload,
 			ID:          id,
-			Target:      "https://example.invalid/hop16",
+			Target:      "https://example.invalid/webhook",
 			ProducerKey: fmt.Sprintf("k-%d", i+1),
 			RequestHash: fmt.Sprintf("%064x", i+1),
 			Type:        domain.TypeHTTPPost,
@@ -135,7 +135,7 @@ func writeLookup(t *testing.T, dir, name, kind string) {
 	}
 
 	path := filepath.Join(dir, name)
-	file, err := os.Create(path) //nolint:gosec // G703: name is a fixed basename; dir is operator HOP16_PPROF_DIR.
+	file, err := os.Create(path) //nolint:gosec // G703: name is a fixed basename; dir is operator HOPPER_PPROF_DIR.
 	if err != nil {
 		t.Fatal(err)
 	}

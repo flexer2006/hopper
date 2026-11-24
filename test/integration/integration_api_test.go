@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
-var publicDenylist = []string{
+var publicDenylist = [...]string{
 	"fence_token",
 	"fence",
 	"claim_expires_at",
@@ -28,19 +29,19 @@ func TestLiveATUC1101Healthz(t *testing.T) {
 	cfg := requireCompose(t)
 	_ = cfg
 
-	resp, raw, err := apiRequest(t.Context(), http.MethodGet, healthzPath, "", "", nil)
+	res, err := apiRequest(t.Context(), http.MethodGet, healthzPath, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		safeLogf(t, "healthz status=%d body=%s", resp.StatusCode, string(raw))
-		t.Fatalf("healthz status = %d, want 200", resp.StatusCode)
+	if res.status != http.StatusOK {
+		safeLogf(t, "healthz status=%d body=%s", res.status, string(res.raw))
+		t.Fatalf("healthz status = %d, want 200", res.status)
 	}
 
 	var body map[string]any
 
-	err = json.Unmarshal(raw, &body)
+	err = json.Unmarshal(res.raw, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,7 @@ func TestLiveATUC1101Healthz(t *testing.T) {
 func TestLiveATUC0101PostJob(t *testing.T) {
 	cfg := requireCompose(t)
 
-	idem := fmt.Sprintf("hop13-uc01-%d", time.Now().UnixNano())
+	idem := fmt.Sprintf("int-uc01-%d", time.Now().UnixNano())
 	id := postAcceptedJob(t, cfg, idem)
 	assertPublicJobShape(t, cfg, id)
 }
@@ -66,7 +67,7 @@ func TestLiveATUC0101PostJob(t *testing.T) {
 func TestLiveATGET01PublicShape(t *testing.T) {
 	cfg := requireCompose(t)
 
-	idem := fmt.Sprintf("hop13-get-%d", time.Now().UnixNano())
+	idem := fmt.Sprintf("int-get-%d", time.Now().UnixNano())
 	id := postAcceptedJob(t, cfg, idem)
 	assertPublicJobShape(t, cfg, id)
 }
@@ -74,53 +75,83 @@ func TestLiveATGET01PublicShape(t *testing.T) {
 func TestLiveATIDEM04SameKeySameID(t *testing.T) {
 	cfg := requireCompose(t)
 
-	idem := fmt.Sprintf("hop13-idem4-%d", time.Now().UnixNano())
-	status, raw1 := postJobs(t, cfg.APIToken, idem, nil)
-	if status != http.StatusAccepted && status != http.StatusServiceUnavailable {
-		safeLogf(t, "first POST status=%d body=%s", status, string(raw1))
-		t.Fatalf("first status = %d", status)
+	idem := fmt.Sprintf("int-idem4-%d", time.Now().UnixNano())
+	res1 := postJobs(t, cfg.APIToken, idem, nil)
+	if res1.status != http.StatusAccepted && res1.status != http.StatusServiceUnavailable {
+		safeLogf(t, "first POST status=%d body=%s", res1.status, string(res1.raw))
+		t.Fatalf("first status = %d", res1.status)
 	}
 
-	firstID := decodeJobID(t, raw1)
+	firstID := decodeJobID(t, res1.raw)
 
-	status, raw2 := postJobs(t, cfg.APIToken, idem, nil)
-	if status != http.StatusAccepted && status != http.StatusServiceUnavailable {
-		safeLogf(t, "second POST status=%d body=%s", status, string(raw2))
-		t.Fatalf("second status = %d", status)
+	res2 := postJobs(t, cfg.APIToken, idem, nil)
+	if res2.status != http.StatusAccepted && res2.status != http.StatusServiceUnavailable {
+		safeLogf(t, "second POST status=%d body=%s", res2.status, string(res2.raw))
+		t.Fatalf("second status = %d", res2.status)
 	}
 
-	secondID := decodeJobID(t, raw2)
+	secondID := decodeJobID(t, res2.raw)
 	if secondID != firstID {
 		t.Fatalf("ids differ: first=%q second=%q", firstID, secondID)
+	}
+}
+
+func TestLiveATIDEM06ConcurrentDuplicateKey(t *testing.T) {
+	cfg := requireCompose(t)
+
+	idem := fmt.Sprintf("int-idem6-%d", time.Now().UnixNano())
+	const workers = 8
+
+	var wg sync.WaitGroup
+
+	statuses := make([]int, workers)
+	ids := make([]string, workers)
+
+	for i := range workers {
+		wg.Go(func() {
+			res := postJobs(t, cfg.APIToken, idem, nil)
+			statuses[i] = res.status
+			if res.status == http.StatusAccepted || res.status == http.StatusServiceUnavailable {
+				ids[i] = decodeJobID(t, res.raw)
+			}
+		})
+	}
+
+	wg.Wait()
+
+	for i := range workers {
+		if statuses[i] != http.StatusAccepted || ids[i] == "" || ids[i] != ids[0] {
+			t.Fatalf("worker %d status=%d id=%q want 202/%q (AT-IDEM-06)", i, statuses[i], ids[i], ids[0])
+		}
 	}
 }
 
 func TestLiveATIDEM05SameKeyDifferentPayload(t *testing.T) {
 	cfg := requireCompose(t)
 
-	idem := fmt.Sprintf("hop13-idem5-%d", time.Now().UnixNano())
+	idem := fmt.Sprintf("int-idem5-%d", time.Now().UnixNano())
 	firstBody := []byte(`{"type":"http_post","target":"https://example.com/","payload":{"n":1},"max_attempts":1}`)
 	secondBody := []byte(`{"type":"http_post","target":"https://example.com/","payload":{"n":2},"max_attempts":1}`)
 
-	status, _ := postJobs(t, cfg.APIToken, idem, firstBody)
-	if status != http.StatusAccepted {
-		t.Fatalf("first status = %d", status)
+	first := postJobs(t, cfg.APIToken, idem, firstBody)
+	if first.status != http.StatusAccepted {
+		t.Fatalf("first status = %d", first.status)
 	}
 
-	status, raw := postJobs(t, cfg.APIToken, idem, secondBody)
-	if status != http.StatusConflict {
-		safeLogf(t, "conflict POST status=%d body=%s", status, string(raw))
-		t.Fatalf("status = %d, want 409", status)
+	second := postJobs(t, cfg.APIToken, idem, secondBody)
+	if second.status != http.StatusConflict {
+		safeLogf(t, "conflict POST status=%d body=%s", second.status, string(second.raw))
+		t.Fatalf("status = %d, want 409", second.status)
 	}
 }
 
 func TestLiveATUC0502ReplayNonDead409(t *testing.T) {
 	cfg := requireCompose(t)
 
-	idem := fmt.Sprintf("hop13-replay-%d", time.Now().UnixNano())
+	idem := fmt.Sprintf("int-replay-%d", time.Now().UnixNano())
 	id := postAcceptedJob(t, cfg, idem)
 
-	replay, replayRaw, err := apiRequest(
+	replay, err := apiRequest(
 		t.Context(),
 		http.MethodPost,
 		"/v1/jobs/"+id+"/replay",
@@ -132,40 +163,40 @@ func TestLiveATUC0502ReplayNonDead409(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if replay.StatusCode != http.StatusConflict {
-		safeLogf(t, "replay status=%d body=%s", replay.StatusCode, string(replayRaw))
-		t.Fatalf("replay status = %d, want 409 for non-dead job", replay.StatusCode)
+	if replay.status != http.StatusConflict {
+		safeLogf(t, "replay status=%d body=%s", replay.status, string(replay.raw))
+		t.Fatalf("replay status = %d, want 409 for non-dead job", replay.status)
 	}
 }
 
 func TestLiveATLIST01DeadList(t *testing.T) {
 	cfg := requireCompose(t)
 
-	bad, badRaw, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs?status=queued", cfg.APIToken, "", nil)
+	bad, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs?status=queued", cfg.APIToken, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if bad.StatusCode != http.StatusBadRequest {
-		safeLogf(t, "list queued status=%d body=%s", bad.StatusCode, string(badRaw))
-		t.Fatalf("status = %d, want 400", bad.StatusCode)
+	if bad.status != http.StatusBadRequest {
+		safeLogf(t, "list queued status=%d body=%s", bad.status, string(bad.raw))
+		t.Fatalf("status = %d, want 400", bad.status)
 	}
 
-	resp, raw, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs?status=dead", cfg.APIToken, "", nil)
+	res, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs?status=dead", cfg.APIToken, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		safeLogf(t, "list dead status=%d body=%s", resp.StatusCode, string(raw))
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	if res.status != http.StatusOK {
+		safeLogf(t, "list dead status=%d body=%s", res.status, string(res.raw))
+		t.Fatalf("status = %d, want 200", res.status)
 	}
 
 	var body struct {
 		Items []map[string]any `json:"items"`
 	}
 
-	err = json.Unmarshal(raw, &body)
+	err = json.Unmarshal(res.raw, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,19 +247,19 @@ func TestLiveATLIST01DeadList(t *testing.T) {
 func assertPublicJobShape(t *testing.T, cfg labConfig, id string) {
 	t.Helper()
 
-	resp, raw, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs/"+id, cfg.APIToken, "", nil)
+	res, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs/"+id, cfg.APIToken, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		safeLogf(t, "GET status=%d body=%s", resp.StatusCode, string(raw))
-		t.Fatalf("GET status = %d", resp.StatusCode)
+	if res.status != http.StatusOK {
+		safeLogf(t, "GET status=%d body=%s", res.status, string(res.raw))
+		t.Fatalf("GET status = %d", res.status)
 	}
 
 	var job map[string]any
 
-	err = json.Unmarshal(raw, &job)
+	err = json.Unmarshal(res.raw, &job)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +286,7 @@ func TestLiveATRELAY01PendingPublished(t *testing.T) {
 	store := openLeaseStore(t, cfg, cfg.Collection, 5*time.Second)
 	defer store.Close(t.Context())
 
-	idem := fmt.Sprintf("hop13-relay01-%d", time.Now().UnixNano())
+	idem := fmt.Sprintf("int-relay01-%d", time.Now().UnixNano())
 	id := postAcceptedJob(t, cfg, idem)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

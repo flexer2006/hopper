@@ -8,31 +8,85 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/flexer2006/hopper/internal/deliver"
+	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/persist"
 )
 
-func extJSON(t *testing.T, value any) string {
+func bsonLookup(t *testing.T, doc bson.D, key string) (any, bool) {
 	t.Helper()
 
-	raw, err := bson.MarshalExtJSON(value, false, false)
-	if err != nil {
-		t.Fatalf("MarshalExtJSON() err = %v", err)
+	for _, elem := range doc {
+		if elem.Key == key {
+			return elem.Value, true
+		}
 	}
 
-	return string(raw)
+	return nil, false
 }
 
-func pipelineJSON(t *testing.T, pipeline mongo.Pipeline) string {
+func mustLookup[T any](t *testing.T, doc bson.D, key string) T {
 	t.Helper()
 
-	return extJSON(t, bson.D{{Key: "stages", Value: pipeline}})
+	val, ok := bsonLookup(t, doc, key)
+	if !ok {
+		t.Fatalf("missing key %q in %+v", key, doc)
+	}
+
+	typed, ok := val.(T)
+	if !ok {
+		var zero T
+		t.Fatalf("key %q = %T, want %T", key, val, zero)
+	}
+
+	return typed
 }
 
-func TestDurableWriteConcernMajorityJournal(t *testing.T) {
+func mustLookupDoc(t *testing.T, doc bson.D, key string) bson.D {
+	t.Helper()
+
+	return mustLookup[bson.D](t, doc, key)
+}
+
+func mustLookupArray(t *testing.T, doc bson.D, key string) bson.A {
+	t.Helper()
+
+	return mustLookup[bson.A](t, doc, key)
+}
+
+func countKeys(doc bson.D, key string) int {
+	n := 0
+
+	for _, elem := range doc {
+		if elem.Key == key {
+			n++
+		}
+	}
+
+	return n
+}
+
+func findSetStage(pipeline mongo.Pipeline) (bson.D, bool) {
+	for _, stage := range pipeline {
+		for _, elem := range stage {
+			if elem.Key == "$set" {
+				sub, ok := elem.Value.(bson.D)
+
+				return sub, ok
+			}
+		}
+	}
+
+	return nil, false
+}
+
+func TestClientOptionsPinsPrimaryMajorityAndTimeouts(t *testing.T) {
 	t.Parallel()
 
 	wc := persist.DurableWriteConcern()
@@ -45,8 +99,34 @@ func TestDurableWriteConcernMajorityJournal(t *testing.T) {
 		t.Fatalf("W = %#v, want majority", wc.W)
 	}
 
-	if persist.ClientOptions("mongodb://localhost:27017/?replicaSet=rs0") == nil {
+	const uri = "mongodb://localhost:27017/?replicaSet=rs0" +
+		"&readPreference=secondaryPreferred&readConcernLevel=local"
+
+	opts := persist.ClientOptions(uri)
+	if opts == nil {
 		t.Fatal("ClientOptions() nil")
+	}
+
+	if opts.ReadPreference == nil || opts.ReadPreference.Mode() != readpref.PrimaryMode {
+		t.Fatalf("ReadPreference = %v, want Primary", opts.ReadPreference)
+	}
+
+	if opts.ReadConcern == nil || opts.ReadConcern.Level != readconcern.Majority().Level {
+		t.Fatalf("ReadConcern = %+v, want majority", opts.ReadConcern)
+	}
+
+	if opts.WriteConcern == nil || opts.WriteConcern.W != writeconcern.WCMajority {
+		t.Fatalf("WriteConcern = %+v, want majority", opts.WriteConcern)
+	}
+
+	if opts.ServerSelectionTimeout == nil ||
+		*opts.ServerSelectionTimeout <= 0 ||
+		*opts.ServerSelectionTimeout > 10*time.Second {
+		t.Fatalf("ServerSelectionTimeout = %v, want bounded (0,10s]", opts.ServerSelectionTimeout)
+	}
+
+	if opts.ConnectTimeout == nil || *opts.ConnectTimeout <= 0 || *opts.ConnectTimeout > 10*time.Second {
+		t.Fatalf("ConnectTimeout = %v, want bounded (0,10s]", opts.ConnectTimeout)
 	}
 }
 
@@ -89,7 +169,10 @@ func TestURIHasReplicaSetAndHello(t *testing.T) {
 	}
 
 	name, err := persist.SetNameFromHello(bson.M{"setName": "rs0"})
-	if err != nil || name != "rs0" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if name != "rs0" {
 		t.Fatalf("setName = %q err = %v", name, err)
 	}
 }
@@ -126,141 +209,228 @@ func TestCheckLeaseBudget(t *testing.T) {
 	}
 }
 
-func TestClaimDuePipelineUsesServerNow(t *testing.T) {
+func TestClaimDuePipelineAndFilterStructure(t *testing.T) {
 	t.Parallel()
 
-	body := pipelineJSON(t, persist.ClaimDuePipeline("fence", "worker", 30000))
-	if !strings.Contains(body, "$$NOW") {
-		t.Fatalf("ClaimDuePipeline missing $$NOW: %s", body)
+	pipe := persist.ClaimDuePipeline("fence", "worker", 30000)
+
+	setStage, ok := findSetStage(pipe)
+	if !ok {
+		t.Fatalf("ClaimDuePipeline missing $set: %+v", pipe)
 	}
 
-	if !strings.Contains(body, "30000") {
-		t.Fatalf("ClaimDuePipeline missing lease ms: %s", body)
+	if val, _ := bsonLookup(t, setStage, "status"); val != string(domain.StatusRunning) {
+		t.Fatalf("status = %v, want running", val)
 	}
 
-	filter := extJSON(t, persist.ClaimDueFilter(testJobID))
-	if !strings.Contains(filter, "$$NOW") {
-		t.Fatalf("ClaimDueFilter missing $$NOW: %s", filter)
+	exp := mustLookupDoc(t, setStage, "claim_expires_at")
+	addArgs := mustLookupArray(t, exp, "$add")
+	if len(addArgs) != 2 || addArgs[0] != "$$NOW" || addArgs[1] != int64(30000) {
+		t.Fatalf("claim_expires_at $add = %+v", addArgs)
+	}
+
+	filter := persist.ClaimDueFilter(testJobID)
+	if val, _ := bsonLookup(t, filter, "_id"); val != testJobID {
+		t.Fatalf("_id = %v", val)
+	}
+
+	if val, _ := bsonLookup(t, filter, "status"); val != string(domain.StatusQueued) {
+		t.Fatalf("status = %v", val)
+	}
+
+	andClause := mustLookupArray(t, filter, "$and")
+	if len(andClause) != 2 {
+		t.Fatalf("$and len = %d, want 2", len(andClause))
 	}
 }
 
-func TestMarkPublishedFilterAndPipeline(t *testing.T) {
+func TestMarkPublishedFilterAndPipelineStructure(t *testing.T) {
 	t.Parallel()
 
-	filter := extJSON(t, persist.MarkPublishedFilter(testJobID, 3))
-	if !strings.Contains(filter, "dispatch.generation") || !strings.Contains(filter, "pending") {
-		t.Fatalf("MarkPublishedFilter = %s", filter)
+	filter := persist.MarkPublishedFilter(testJobID, 3)
+	if gen, _ := bsonLookup(t, filter, "dispatch.generation"); gen != 3 {
+		t.Fatalf("dispatch.generation = %v, want 3", gen)
 	}
 
-	body := pipelineJSON(t, persist.MarkPublishedPipeline())
-	if !strings.Contains(body, "$$NOW") || !strings.Contains(body, "published") {
-		t.Fatalf("MarkPublishedPipeline = %s", body)
+	if st, _ := bsonLookup(t, filter, "dispatch.status"); st != dispatch.StatusPending {
+		t.Fatalf("dispatch.status = %v, want pending", st)
+	}
+
+	pipe := persist.MarkPublishedPipeline()
+
+	setStage, ok := findSetStage(pipe)
+	if !ok {
+		t.Fatal("MarkPublishedPipeline missing $set")
+	}
+
+	if st, _ := bsonLookup(t, setStage, "dispatch.status"); st != dispatch.StatusPublished {
+		t.Fatalf("dispatch.status = %v", st)
+	}
+
+	if pub, _ := bsonLookup(t, setStage, "dispatch.published_at"); pub != "$$NOW" {
+		t.Fatalf("dispatch.published_at = %v, want $$NOW", pub)
 	}
 }
 
-func TestLeaseAndNotDueFiltersUseNOW(t *testing.T) {
+func TestFiltersCompareDirectionWithServerNow(t *testing.T) {
 	t.Parallel()
 
-	lease := extJSON(t, persist.LeaseFilter(testJobID))
-	if !strings.Contains(lease, "$$NOW") || !strings.Contains(lease, "claim_expires_at") {
-		t.Fatalf("LeaseFilter = %s", lease)
+	lease := persist.LeaseFilter(testJobID)
+	expr := mustLookupDoc(t, lease, "$expr")
+	ltArgs := mustLookupArray(t, expr, "$lt")
+	if len(ltArgs) != 2 || ltArgs[0] != "$claim_expires_at" || ltArgs[1] != "$$NOW" {
+		t.Fatalf("LeaseFilter $lt = %+v", ltArgs)
 	}
 
-	held := extJSON(t, persist.LeaseHeldFilter(testJobID))
-	if !strings.Contains(held, "$$NOW") {
-		t.Fatalf("LeaseHeldFilter = %s", held)
+	held := persist.LeaseHeldFilter(testJobID)
+	heldExpr := mustLookupDoc(t, held, "$expr")
+	gteArgs := mustLookupArray(t, heldExpr, "$gte")
+	if len(gteArgs) != 2 || gteArgs[0] != "$claim_expires_at" || gteArgs[1] != "$$NOW" {
+		t.Fatalf("LeaseHeldFilter $gte = %+v", gteArgs)
 	}
 
-	notDue := extJSON(t, persist.NotDueFilter(testJobID))
-	if !strings.Contains(notDue, "$$NOW") {
-		t.Fatalf("NotDueFilter = %s", notDue)
+	notDue := persist.NotDueFilter(testJobID)
+	notDueExpr := mustLookupDoc(t, notDue, "$expr")
+	gtArgs := mustLookupArray(t, notDueExpr, "$gt")
+	if len(gtArgs) != 2 || gtArgs[0] != "$not_before" || gtArgs[1] != "$$NOW" {
+		t.Fatalf("NotDueFilter $gt = %+v", gtArgs)
 	}
 
-	heal := extJSON(t, persist.HealingFilter(30000))
-	if !strings.Contains(heal, "$$NOW") || !strings.Contains(heal, "published") {
-		t.Fatalf("HealingFilter = %s", heal)
+	notDueRetry := persist.NotDueRetryFilter(testJobID, 4)
+	if gen, _ := bsonLookup(t, notDueRetry, "dispatch.generation"); gen != 4 {
+		t.Fatalf("NotDueRetryFilter gen = %v", gen)
 	}
 
-	promote := extJSON(t, persist.PromoteDueRetryFilter(testJobID, 2))
-	if !strings.Contains(promote, "retry") || !strings.Contains(promote, "pending") ||
-		!strings.Contains(promote, "$$NOW") {
-		t.Fatalf("PromoteDueRetryFilter = %s", promote)
+	if intent, _ := bsonLookup(t, notDueRetry, "dispatch.intent"); intent != dispatch.IntentRetry {
+		t.Fatalf("NotDueRetryFilter intent = %v", intent)
 	}
 
-	pending := extJSON(t, persist.PendingFilter())
-	if !strings.Contains(pending, "pending") {
-		t.Fatalf("PendingFilter = %s", pending)
+	ndExpr := mustLookupDoc(t, notDueRetry, "$expr")
+	ndGt := mustLookupArray(t, ndExpr, "$gt")
+	if len(ndGt) != 2 || ndGt[0] != "$not_before" || ndGt[1] != "$$NOW" {
+		t.Fatalf("NotDueRetryFilter $gt = %+v", ndGt)
 	}
 
-	scan := extJSON(t, persist.LeaseScanFilter())
-	if !strings.Contains(scan, "$$NOW") || !strings.Contains(scan, "claim_expires_at") ||
-		!strings.Contains(scan, "running") {
-		t.Fatalf("LeaseScanFilter = %s", scan)
+	pending := persist.PendingFilter()
+	statusIn := mustLookupDoc(t, pending, "status")
+	allowed := mustLookupArray(t, statusIn, "$in")
+	if len(allowed) != 2 || allowed[0] != string(domain.StatusQueued) || allowed[1] != string(domain.StatusDead) {
+		t.Fatalf("PendingFilter status $in = %+v", allowed)
 	}
 
-	healID := extJSON(t, persist.HealPublishedFilter(testJobID, 4, 30000))
-	if !strings.Contains(healID, testJobID) || !strings.Contains(healID, "dispatch.generation") {
-		t.Fatalf("HealPublishedFilter = %s", healID)
+	if ds, _ := bsonLookup(t, pending, "dispatch.status"); ds != dispatch.StatusPending {
+		t.Fatalf("PendingFilter dispatch.status = %v", ds)
 	}
 
-	enq := pipelineJSON(t, persist.EnqueuePendingPipeline())
-	if !strings.Contains(enq, "$$NOW") || !strings.Contains(enq, "enqueue") {
-		t.Fatalf("EnqueuePendingPipeline = %s", enq)
+	scan := persist.LeaseScanFilter()
+	if st, _ := bsonLookup(t, scan, "status"); st != string(domain.StatusRunning) {
+		t.Fatalf("LeaseScanFilter status = %v", st)
+	}
+
+	heal := persist.HealingFilter(30000)
+	if ds, _ := bsonLookup(t, heal, "dispatch.status"); ds != dispatch.StatusPublished {
+		t.Fatalf("HealingFilter dispatch.status = %v", ds)
+	}
+
+	healID := persist.HealPublishedFilter(testJobID, 4, 30000)
+	if gen, _ := bsonLookup(t, healID, "dispatch.generation"); gen != 4 {
+		t.Fatalf("HealPublishedFilter gen = %v", gen)
+	}
+
+	promote := persist.PromoteDueRetryFilter(testJobID, 2)
+	if intent, _ := bsonLookup(t, promote, "dispatch.intent"); intent != dispatch.IntentRetry {
+		t.Fatalf("PromoteDueRetryFilter intent = %v", intent)
 	}
 }
 
-func TestOutcomeAndCapPipelines(t *testing.T) {
+func TestPendingDispatchClearsOptionalFieldsWithoutDuplicateKeys(t *testing.T) {
 	t.Parallel()
 
-	success := pipelineJSON(t, persist.OutcomePipeline(deliver.OutcomeIn{
-		Status: domain.StatusSucceeded,
-	}))
-	if strings.Contains(success, `"intent"`) {
-		t.Fatalf("success pipeline rotated dispatch: %s", success)
+	pipelines := [...]struct {
+		pipeline mongo.Pipeline
+		name     string
+	}{
+		{name: "CapDead", pipeline: persist.CapDeadPipeline()},
+		{name: "EnqueuePending", pipeline: persist.EnqueuePendingPipeline()},
+		{name: "LeaseRecover", pipeline: persist.LeaseRecoverPipeline()},
+		{name: "Replay", pipeline: persist.ReplayPipeline("ops")},
 	}
 
-	if !strings.Contains(success, "$$NOW") {
-		t.Fatalf("success pipeline missing $$NOW: %s", success)
+	for _, tc := range pipelines {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			setStage, ok := findSetStage(tc.pipeline)
+			if !ok {
+				t.Fatal("missing $set")
+			}
+
+			disp := mustLookupDoc(t, setStage, "dispatch")
+			for _, field := range [...]string{"published_at", "not_before", "attempt"} {
+				if val, exists := bsonLookup(t, disp, field); !exists || val != "$$REMOVE" {
+					t.Fatalf("%s dispatch.%s = %v (exists=%v), want $$REMOVE", tc.name, field, val, exists)
+				}
+			}
+		})
+	}
+}
+
+func TestOutcomeAndCapPipelinesStructure(t *testing.T) {
+	t.Parallel()
+
+	successPipe := persist.OutcomePipeline(deliver.OutcomeIn{Status: domain.StatusSucceeded})
+
+	setStage, ok := findSetStage(successPipe)
+	if !ok {
+		t.Fatal("success pipeline missing $set")
 	}
 
-	if !strings.Contains(success, "$concatArrays") || !strings.Contains(success, "$attempts") {
-		t.Fatalf("success pipeline missing append: %s", success)
+	if _, rotated := bsonLookup(t, setStage, "dispatch"); rotated {
+		t.Fatalf("success pipeline must not rotate dispatch: %+v", setStage)
 	}
 
-	if strings.Contains(success, `"cycle"`) {
-		t.Fatalf("success pipeline must not $set cycle: %s", success)
+	if ds, _ := bsonLookup(t, setStage, "dispatch.status"); ds != dispatch.StatusPublished {
+		t.Fatalf("success dispatch.status = %v, want published", ds)
 	}
 
-	retry := pipelineJSON(t, persist.OutcomePipeline(deliver.OutcomeIn{
+	pubAt := mustLookupDoc(t, setStage, "dispatch.published_at")
+	ifNull := mustLookupArray(t, pubAt, "$ifNull")
+	if len(ifNull) != 2 || ifNull[0] != "$dispatch.published_at" || ifNull[1] != "$$NOW" {
+		t.Fatalf("success dispatch.published_at $ifNull = %+v", ifNull)
+	}
+
+	retryPipe := persist.OutcomePipeline(deliver.OutcomeIn{
 		Status:       domain.StatusQueued,
-		DelaySeconds: 1,
-		Queue:        "jobs.delay.1s",
+		DelaySeconds: 2,
+		Queue:        "jobs.delay.2s",
 		AttemptsDone: 1,
-	}))
-	if !strings.Contains(retry, "$$NOW") || !strings.Contains(retry, "1000") {
-		t.Fatalf("retry pipeline delay ms missing: %s", retry)
+	})
+	if len(retryPipe) < 3 {
+		t.Fatalf("retryPipe len = %d", len(retryPipe))
 	}
 
-	dead := pipelineJSON(t, persist.OutcomePipeline(deliver.OutcomeIn{
-		Status: domain.StatusDead,
-	}))
-	if !strings.Contains(dead, domain.QueueDLQ) || !strings.Contains(dead, "$$NOW") {
-		t.Fatalf("dead pipeline = %s", dead)
+	retrySet, ok := retryPipe[len(retryPipe)-1][0].Value.(bson.D)
+	if !ok {
+		t.Fatalf("retry final stage = %+v", retryPipe[len(retryPipe)-1])
 	}
 
-	capBody := pipelineJSON(t, persist.CapDeadPipeline())
-	if !strings.Contains(capBody, "$$NOW") || !strings.Contains(capBody, domain.QueueDLQ) {
-		t.Fatalf("CapDeadPipeline = %s", capBody)
+	retryDisp := mustLookupDoc(t, retrySet, "dispatch")
+	if countKeys(retryDisp, "attempt") != 1 || countKeys(retryDisp, "not_before") != 1 {
+		t.Fatalf("duplicate keys in retry dispatch: %+v", retryDisp)
 	}
 
-	lease := pipelineJSON(t, persist.LeaseRecoverPipeline())
-	if !strings.Contains(lease, "$$NOW") || !strings.Contains(lease, `"enqueue"`) {
-		t.Fatalf("LeaseRecoverPipeline = %s", lease)
+	if att, _ := bsonLookup(t, retryDisp, "attempt"); att != 1 {
+		t.Fatalf("retry dispatch.attempt = %v, want 1", att)
 	}
 
-	replayBody := pipelineJSON(t, persist.ReplayPipeline("ops"))
-	if !strings.Contains(replayBody, "$$NOW") {
-		t.Fatalf("ReplayPipeline = %s", replayBody)
+	if pub, _ := bsonLookup(t, retryDisp, "published_at"); pub != "$$REMOVE" {
+		t.Fatalf("retry dispatch.published_at = %v, want $$REMOVE", pub)
+	}
+
+	nb := mustLookupDoc(t, retryDisp, "not_before")
+	nbAdd := mustLookupArray(t, nb, "$add")
+	if len(nbAdd) != 2 || nbAdd[0] != "$$NOW" || nbAdd[1] != int64(2000) {
+		t.Fatalf("retry dispatch.not_before $add = %+v", nbAdd)
 	}
 }
 
@@ -272,32 +442,55 @@ func TestIndexModelsUniqueAndPartial(t *testing.T) {
 		t.Fatalf("IndexModels() len = %d", len(models))
 	}
 
-	raw := extJSON(t, models[0].Keys)
-	if !strings.Contains(raw, "producer_idempotency_key") {
-		t.Fatalf("unique keys = %s", raw)
+	keys0, ok := models[0].Keys.(bson.D)
+	if !ok || keys0[0].Key != "producer_idempotency_key" {
+		t.Fatalf("models[0].Keys = %+v", models[0].Keys)
 	}
 
-	partial := extJSON(t, models[2].Keys)
-	if !strings.Contains(partial, "dispatch.status") {
-		t.Fatalf("pending keys = %s", partial)
+	keys1, ok := models[1].Keys.(bson.D)
+	if !ok || len(keys1) != 2 || keys1[0].Key != "status" || keys1[1].Key != "updated_at" || keys1[1].Value != -1 {
+		t.Fatalf("models[1].Keys = %+v, want {status:1, updated_at:-1}", models[1].Keys)
+	}
+
+	keys2, ok := models[2].Keys.(bson.D)
+	if !ok || len(keys2) != 3 ||
+		keys2[0].Key != "status" ||
+		keys2[1].Key != "dispatch.status" ||
+		keys2[2].Key != "dispatch.created_at" {
+		t.Fatalf("models[2].Keys = %+v, want {status:1, dispatch.status:1, dispatch.created_at:1}", models[2].Keys)
+	}
+
+	var opts3 options.IndexOptions
+	for _, fn := range models[3].Options.List() {
+		if err := fn(&opts3); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	partial3, ok := opts3.PartialFilterExpression.(bson.D)
+	if !ok {
+		t.Fatalf("models[3] missing partialFilterExpression: %+v", opts3.PartialFilterExpression)
+	}
+
+	if val, _ := bsonLookup(t, partial3, "status"); val != string(domain.StatusRunning) {
+		t.Fatalf("models[3] partial status = %v, want running", val)
 	}
 }
 
-func TestOutcomeFilterFenceCAS(t *testing.T) {
+func TestOutcomeFilterGenerationCAS(t *testing.T) {
 	t.Parallel()
 
-	raw := extJSON(t, persist.OutcomeFilter(testJobID, "fence", 2))
-	if !strings.Contains(raw, "fence_token") || !strings.Contains(raw, "running") || !strings.Contains(raw, "cycle") {
-		t.Fatalf("OutcomeFilter = %s", raw)
+	withoutGen := persist.OutcomeFilter(testJobID, "fence", 2, 0)
+	if _, hasGen := bsonLookup(t, withoutGen, "dispatch.generation"); hasGen {
+		t.Fatalf("OutcomeFilter with gen=0 must omit dispatch.generation: %+v", withoutGen)
 	}
 
-	capFilter := extJSON(t, persist.CapDeadFilter(testJobID))
-	if !strings.Contains(capFilter, "queued") {
-		t.Fatalf("CapDeadFilter = %s", capFilter)
+	withGen := persist.OutcomeFilter(testJobID, "fence", 2, 5)
+	if gen, hasGen := bsonLookup(t, withGen, "dispatch.generation"); !hasGen || gen != 5 {
+		t.Fatalf("OutcomeFilter with gen=5 = %v (has=%v)", gen, hasGen)
 	}
 
-	replayFilter := extJSON(t, persist.ReplayFilter(testJobID))
-	if !strings.Contains(replayFilter, "dead") {
-		t.Fatalf("ReplayFilter = %s", replayFilter)
+	if val, _ := bsonLookup(t, withGen, "fence_token"); val != "fence" {
+		t.Fatalf("fence_token = %v", val)
 	}
 }

@@ -10,8 +10,8 @@ import (
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/query"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
@@ -19,7 +19,7 @@ func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 func TestQueryGetAndListDead(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	svc := query.NewService(st)
@@ -43,12 +43,18 @@ func TestQueryGetAndListDead(t *testing.T) {
 	}
 
 	got, err := svc.Get(t.Context(), "aaaaaaaaaaaaaaaaaaaaaaaa")
-	if err != nil || got.Target == "" || len(got.Payload) == 0 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Target == "" || len(got.Payload) == 0 {
 		t.Fatalf("get = %+v %v", got, err)
 	}
 
 	items, err := svc.ListDead(t.Context())
-	if err != nil || len(items) != 0 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 0 {
 		t.Fatalf("list empty = %v %v", items, err)
 	}
 
@@ -57,7 +63,7 @@ func TestQueryGetAndListDead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           "aaaaaaaaaaaaaaaaaaaaaaaa",
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -69,7 +75,10 @@ func TestQueryGetAndListDead(t *testing.T) {
 	}
 
 	items, err = svc.ListDead(t.Context())
-	if err != nil || len(items) != 1 || items[0].ID != "aaaaaaaaaaaaaaaaaaaaaaaa" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "aaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("list dead = %+v %v", items, err)
 	}
 }

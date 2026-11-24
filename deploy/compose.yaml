@@ -40,9 +40,32 @@ services:
   mongo:
     <<: *infra-hardening
     image: mongo:7.0.43@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca
-    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    user: "999:999"
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -f /etc/mongo/keyfile ]; then
+          cp /etc/mongo/keyfile /tmp/mongo-keyfile
+        else
+          printf '%s\n' "$${HOPPER_MONGO_KEYFILE:?set HOPPER_MONGO_KEYFILE}" > /tmp/mongo-keyfile
+        fi
+        chmod 0600 /tmp/mongo-keyfile
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --auth --keyFile /tmp/mongo-keyfile
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${HOPPER_MONGO_ROOT_USER:-hopper_admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${HOPPER_MONGO_ROOT_PASSWORD:?set HOPPER_MONGO_ROOT_PASSWORD}
+      HOPPER_MONGO_DB: ${HOPPER_MONGO_DB:-hopper}
+      HOPPER_MONGO_USER: ${HOPPER_MONGO_USER:-hopper}
+      HOPPER_MONGO_PASSWORD: ${HOPPER_MONGO_PASSWORD:?set HOPPER_MONGO_PASSWORD}
+      HOPPER_MONGO_KEYFILE: ${HOPPER_MONGO_KEYFILE:?set HOPPER_MONGO_KEYFILE}
     volumes:
       - mongo_data:/data/db
+      - ./mongo-init.js:/docker-entrypoint-initdb.d/01-hopper-user.js:ro
     networks:
       - backend
     mem_limit: 512m
@@ -52,27 +75,47 @@ services:
     healthcheck:
       test:
         [
-          "CMD",
-          "mongosh",
-          "--quiet",
-          "--eval",
-          "try { const h=db.hello(); if (!h.setName) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) } quit(h.isWritablePrimary ? 0 : 1) } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) }",
+          "CMD-SHELL",
+          "mongosh --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"try { const h=db.hello(); if (!h.setName) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) } quit(h.isWritablePrimary ? 0 : 1) } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) }\"",
         ]
       interval: 10s
       timeout: 5s
       retries: 30
       start_period: 10s
-    ports:
-      - "127.0.0.1:27017:27017"
 
   rabbitmq:
     <<: *infra-hardening
     image: rabbitmq:4.0.7-management-alpine@sha256:011e8d48c9d4e9e0bc94d709e2b1b68fccf51de6680bcda302566dff0465764f
     hostname: rabbitmq
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -f /etc/rabbitmq/definitions.json ]; then
+          cp /etc/rabbitmq/definitions.json /tmp/rabbitmq-definitions.json
+        else
+          : "$${HOPPER_AMQP_PASSWORD:?set HOPPER_AMQP_PASSWORD}"
+          PW_ESC="$$(printf '%s' "$$HOPPER_AMQP_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+          export_pw="$$PW_ESC" awk '
+            BEGIN { pw = ENVIRON["export_pw"] }
+            {
+              idx = index($$0, "REPLACE_ME.Amqp-Pass~Example!")
+              if (idx > 0) {
+                $$0 = substr($$0, 1, idx - 1) pw substr($$0, idx + 29)
+              }
+              print
+            }
+          ' /etc/rabbitmq/definitions.example.json > /tmp/rabbitmq-definitions.json
+        fi
+        chown rabbitmq:rabbitmq /tmp/rabbitmq-definitions.json
+        chmod 0600 /tmp/rabbitmq-definitions.json
+        exec docker-entrypoint.sh rabbitmq-server
+    environment:
+      HOPPER_AMQP_PASSWORD: ${HOPPER_AMQP_PASSWORD:?set HOPPER_AMQP_PASSWORD}
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
       - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
-      - ./rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./rabbitmq-definitions.example.json:/etc/rabbitmq/definitions.example.json:ro
     networks:
       - backend
     mem_limit: 512m
@@ -89,9 +132,6 @@ services:
       timeout: 5s
       retries: 20
       start_period: 25s
-    ports:
-      - "127.0.0.1:5672:5672"
-      - "127.0.0.1:15672:15672"
 
   api:
     <<: *hopper-common
@@ -107,6 +147,12 @@ services:
       HOPPER_CONFIG_FILE: /etc/hopper/hopper.yaml
       GOMEMLIMIT: 100MiB
     stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "/hopper", "health", "api"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
     networks:
       - edge
       - backend
@@ -120,6 +166,12 @@ services:
       HOPPER_CONFIG_FILE: /etc/hopper/hopper.yaml
       GOMEMLIMIT: 205MiB
     stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "/hopper", "health", "worker"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
     networks:
       - edge
       - backend
@@ -130,7 +182,7 @@ services:
     user: "101:101"
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
     networks:

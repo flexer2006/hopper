@@ -18,11 +18,16 @@ type stubJobs struct {
 	pending, healing                                                      []dispatch.Intent
 	expired, recovered                                                    []string
 	listErr, healList, leaseErr, recoverErr, promoteErr, healErr, markErr error
-	mu                                                                    sync.Mutex
-	recoverOK                                                             bool
+
+	pendingCalls, healingCalls int
+	mu                         sync.Mutex
+	recoverOK                  bool
+
+	allDeadlines bool
+	deadlineInit bool
 }
 
-func (s *stubJobs) MarkPublished(context.Context, string, int) error { return s.markErr }
+func (s *stubJobs) MarkPublished(_ context.Context, _ string, _ int) error { return s.markErr }
 
 func (s *stubJobs) RecoverExpiredLease(_ context.Context, id string) (bool, error) {
 	s.mu.Lock()
@@ -40,23 +45,33 @@ func (s *stubJobs) RecoverExpiredLease(_ context.Context, id string) (bool, erro
 	return ok, nil
 }
 
-func (s *stubJobs) ListExpiredLeases(context.Context, int) ([]string, error) {
+func (s *stubJobs) ListExpiredLeases(_ context.Context, _ int) ([]string, error) {
 	return s.expired, s.leaseErr
 }
 
-func (s *stubJobs) ListPending(context.Context, int) ([]dispatch.Intent, error) {
+func (s *stubJobs) ListPending(ctx context.Context, _ int) ([]dispatch.Intent, error) {
+	s.mu.Lock()
+	s.pendingCalls++
+	s.recordDeadline(ctx)
+	s.mu.Unlock()
+
 	return s.pending, s.listErr
 }
 
-func (s *stubJobs) ListDueHealing(context.Context, time.Duration, int) ([]dispatch.Intent, error) {
+func (s *stubJobs) ListDueHealing(ctx context.Context, _ time.Duration, _ int) ([]dispatch.Intent, error) {
+	s.mu.Lock()
+	s.healingCalls++
+	s.recordDeadline(ctx)
+	s.mu.Unlock()
+
 	return s.healing, s.healList
 }
 
-func (s *stubJobs) PromoteDueRetry(context.Context, string, int) (dispatch.Intent, error) {
+func (s *stubJobs) PromoteDueRetry(_ context.Context, _ string, _ int) (dispatch.Intent, error) {
 	return dispatch.Intent{}, s.promoteErr
 }
 
-func (s *stubJobs) StartHealing(context.Context, string, int, time.Duration) (dispatch.Intent, error) {
+func (s *stubJobs) StartHealing(_ context.Context, _ string, _ int, _ time.Duration) (dispatch.Intent, error) {
 	if s.healErr != nil {
 		return dispatch.Intent{}, s.healErr
 	}
@@ -75,21 +90,52 @@ func (s *stubJobs) snapshotRecovered() []string {
 	return slices.Clone(s.recovered)
 }
 
+func (s *stubJobs) recordDeadline(ctx context.Context) {
+	_, ok := ctx.Deadline()
+	if !s.deadlineInit {
+		s.deadlineInit = true
+		s.allDeadlines = ok
+	} else {
+		s.allDeadlines = s.allDeadlines && ok
+	}
+}
+
+func (s *stubJobs) pendingCallsCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.pendingCalls
+}
+
+func (s *stubJobs) healingCallsCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.healingCalls
+}
+
+func (s *stubJobs) sawDeadlines() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.deadlineInit && s.allDeadlines
+}
+
 func TestRelayTickListErrors(t *testing.T) {
 	t.Parallel()
 
 	want := errors.New("list")
 	rel := dispatch.NewRelay(&stubJobs{listErr: want}, new(recPub), dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err := rel.Tick(t.Context())
+	err := rel.TickPending(t.Context())
 	if !errors.Is(err, want) {
-		t.Fatalf("Tick() err = %v", err)
+		t.Fatalf("TickPending() err = %v", err)
 	}
 
 	rel = dispatch.NewRelay(&stubJobs{healList: want}, new(recPub), dispatch.Config{Limit: 8}, zap.NewNop())
-	err = rel.Tick(t.Context())
+	err = rel.TickHealing(t.Context())
 	if !errors.Is(err, want) {
-		t.Fatalf("Tick() heal list err = %v", err)
+		t.Fatalf("TickHealing() heal list err = %v", err)
 	}
 }
 
@@ -161,7 +207,7 @@ func TestRelayHealErrorPaths(t *testing.T) {
 		healErr: dispatch.ErrNotFound,
 	}, new(recPub), dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err := rel.Tick(t.Context())
+	err := rel.TickHealing(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +217,7 @@ func TestRelayHealErrorPaths(t *testing.T) {
 		healErr: errors.New("mongo"),
 	}, new(recPub), dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err = rel.Tick(t.Context())
+	err = rel.TickHealing(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +226,7 @@ func TestRelayHealErrorPaths(t *testing.T) {
 		healing: []dispatch.Intent{item},
 	}, &recPub{err: errors.New("nack")}, dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err = rel.Tick(t.Context())
+	err = rel.TickHealing(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,13 +247,13 @@ func TestRelayPromoteAndMarkSkip(t *testing.T) {
 		promoteErr: dispatch.ErrStaleGeneration,
 	}, new(recPub), dispatch.Config{Limit: 4096}, zap.NewNop())
 
-	err := rel.Tick(t.Context())
+	err := rel.TickPending(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestRelayNotDueRetryDoesNotPublish(t *testing.T) {
+func TestRelayNotDueRetryPublishesDelayQueue(t *testing.T) {
 	t.Parallel()
 
 	item := dispatch.Intent{
@@ -220,16 +266,16 @@ func TestRelayNotDueRetryDoesNotPublish(t *testing.T) {
 	pub := new(recPub)
 	rel := dispatch.NewRelay(&stubJobs{
 		pending:    []dispatch.Intent{item},
-		promoteErr: dispatch.ErrNotFound,
+		promoteErr: dispatch.ErrRetryNotDue,
 	}, pub, dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err := rel.Tick(t.Context())
+	err := rel.TickPending(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if pub.last().n != 0 {
-		t.Fatalf("not-due retry published n=%d", pub.last().n)
+	if hit := pub.last(); hit.n != 1 || hit.queue != "jobs.delay.60s" {
+		t.Fatalf("not-due retry publish = %+v, want jobs.delay.60s", hit)
 	}
 }
 
@@ -249,7 +295,7 @@ func TestRelayHealSkipsStaleGeneration(t *testing.T) {
 		healErr: dispatch.ErrStaleGeneration,
 	}, pub, dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err := rel.Tick(t.Context())
+	err := rel.TickHealing(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

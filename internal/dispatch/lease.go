@@ -10,11 +10,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const (
+	defaultTickTimeout = 15 * time.Second
+	maxTickTimeout     = 30 * time.Second
+)
+
 func (r *Relay) Run(ctx context.Context) error {
 	grp, grpCtx := errgroup.WithContext(ctx)
 
-	grp.Go(func() error { return r.loop(grpCtx, r.interval, r.Tick) })
+	grp.Go(func() error { return r.loop(grpCtx, r.interval, r.TickPending) })
 	grp.Go(func() error { return r.loop(grpCtx, r.lease, r.TickLeases) })
+	grp.Go(func() error { return r.loop(grpCtx, r.healing, r.TickHealing) })
 
 	err := grp.Wait()
 	if err != nil {
@@ -53,15 +59,33 @@ func (r *Relay) loop(ctx context.Context, period time.Duration, tick func(contex
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
 
+	timeout := tickTimeout(period)
+
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			tickErr := tick(ctx)
+			tickCtx, cancel := context.WithTimeout(ctx, timeout)
+			tickErr := tick(tickCtx)
+
+			cancel()
+
 			if tickErr != nil && !errors.Is(tickErr, context.Canceled) {
 				r.log.Warn("relay tick", zap.Error(tickErr))
 			}
 		}
 	}
+}
+
+func tickTimeout(period time.Duration) time.Duration {
+	if period <= defaultTickTimeout {
+		return defaultTickTimeout
+	}
+
+	if period >= maxTickTimeout {
+		return maxTickTimeout
+	}
+
+	return period
 }

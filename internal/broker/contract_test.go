@@ -16,7 +16,7 @@ import (
 func TestEnqueueGoldenMatchesSchemaATCONTRACT02(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile(testutil.ProductDocs(t, "contracts", "enqueue-message.schema.json"))
+	raw, err := os.ReadFile(testutil.APIFile(t, "contracts", "enqueue-message.schema.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestEnqueueGoldenMatchesSchemaATCONTRACT02(t *testing.T) {
 func TestDLQGoldenMatchesSchemaATCONTRACT04(t *testing.T) {
 	t.Parallel()
 
-	raw, err := os.ReadFile(testutil.ProductDocs(t, "contracts", "dlq-message.schema.json"))
+	raw, err := os.ReadFile(testutil.APIFile(t, "contracts", "dlq-message.schema.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestDLQGoldenMatchesSchemaATCONTRACT04(t *testing.T) {
 		byTitle[title] = variant
 	}
 
-	for _, title := range []string{"KnownJobTerminal", "GhostMissingDocument", "MalformedWithoutJob"} {
+	for _, title := range [...]string{"KnownJobTerminal", "GhostMissingDocument", "MalformedWithoutJob"} {
 		if byTitle[title] == nil {
 			t.Fatalf("missing oneOf variant %q", title)
 		}

@@ -1,4 +1,4 @@
-package platform
+package testutil
 
 import (
 	"fmt"
@@ -7,9 +7,12 @@ import (
 	"strings"
 )
 
-const yamlOwnerRW = 0o600
+const (
+	minAPITokenBytes = 32
+	yamlOwnerRW      = 0o600
+)
 
-func ValidToken() string { return strings.Repeat("a", MinAPITokenBytes) }
+func ValidToken() string { return strings.Repeat("a", minAPITokenBytes) }
 
 func MinimalYAML(token string) string {
 	return "api_token: \"" + token + "\"\nlog_level: info\nlog_stack_traces: false\n"
@@ -20,7 +23,7 @@ func WriteTempConfig(dir, token string) (string, error) {
 
 	err := os.WriteFile(path, []byte(MinimalYAML(token)), yamlOwnerRW)
 	if err != nil {
-		return "", fmt.Errorf("%w: write %s: %w", ErrConfig, path, err)
+		return "", fmt.Errorf("write %s: %w", path, err)
 	}
 
 	return path, nil

@@ -35,29 +35,8 @@ func ModuleRoot(tb testing.TB) string {
 	return ""
 }
 
-func ResolveProductDocs(moduleRoot string, parts ...string) (string, bool) {
-	candidates := []string{
-		filepath.Join(append([]string{moduleRoot, "..", "docs"}, parts...)...),
-		filepath.Join(append([]string{moduleRoot, "docs"}, parts...)...),
-	}
-
-	for _, path := range candidates {
-		_, err := os.Stat(path)
-		if err == nil {
-			return path, true
-		}
-	}
-
-	return "", false
-}
-
-func ProductDocs(tb testing.TB, parts ...string) string {
+func APIFile(tb testing.TB, parts ...string) string {
 	tb.Helper()
 
-	path, ok := ResolveProductDocs(ModuleRoot(tb), parts...)
-	if !ok {
-		tb.Fatalf("product docs not found for %s (tried ../docs then module docs/)", filepath.Join(parts...))
-	}
-
-	return path
+	return filepath.Join(append([]string{ModuleRoot(tb), "api"}, parts...)...)
 }

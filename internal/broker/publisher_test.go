@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -16,6 +17,13 @@ import (
 type stubWaiter struct {
 	err   error
 	acked bool
+}
+
+type blockingWaiter struct {
+	entered   chan struct{}
+	release   chan struct{}
+	enterOnce sync.Once
+	acked     bool
 }
 
 type publishCall struct {
@@ -45,6 +53,19 @@ func (stub stubWaiter) WaitContext(ctx context.Context) (bool, error) {
 
 	default:
 		return stub.acked, nil
+	}
+}
+
+func (bw *blockingWaiter) WaitContext(ctx context.Context) (bool, error) {
+	if bw.entered != nil {
+		bw.enterOnce.Do(func() { close(bw.entered) })
+	}
+
+	select {
+	case <-bw.release:
+		return bw.acked, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
 	}
 }
 
@@ -83,7 +104,10 @@ func TestPublishAckNackTimeout(t *testing.T) {
 		}
 
 		id, err := broker.ParseEnqueue(got.msg.Body)
-		if err != nil || id != testJobID {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if id != testJobID {
 			t.Fatalf("body = %s err=%v", got.msg.Body, err)
 		}
 	})
@@ -120,8 +144,7 @@ func TestPublishAckNackTimeout(t *testing.T) {
 	t.Run("nack AT-DLQ-01", func(t *testing.T) {
 		t.Parallel()
 
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return stubWaiter{acked: false}, nil
 		}, broker.DefaultConfirmTimeout)
@@ -139,8 +162,7 @@ func TestPublishAckNackTimeout(t *testing.T) {
 	t.Run("timeout not nack", func(t *testing.T) {
 		t.Parallel()
 
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return stubWaiter{err: context.DeadlineExceeded}, nil
 		}, broker.DefaultConfirmTimeout)
@@ -158,8 +180,7 @@ func TestPublishAckNackTimeout(t *testing.T) {
 	t.Run("canceled not nack", func(t *testing.T) {
 		t.Parallel()
 
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return stubWaiter{err: context.Canceled}, nil
 		}, broker.DefaultConfirmTimeout)
@@ -185,11 +206,20 @@ func TestPublishErrorPaths(t *testing.T) {
 		}
 	})
 
+	t.Run("nil publish func", func(t *testing.T) {
+		t.Parallel()
+
+		pub := broker.NewPublisher(nil, broker.DefaultConfirmTimeout)
+		err := pub.Publish(t.Context(), broker.QueueJobs, nil)
+		if !errors.Is(err, broker.ErrNoConfirm) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+
 	t.Run("nil waiter", func(t *testing.T) {
 		t.Parallel()
 
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return nil, nil //nolint:nilnil // AMQP returns a nil waiter when confirm mode is off.
 		}, 0)
@@ -204,8 +234,7 @@ func TestPublishErrorPaths(t *testing.T) {
 		t.Parallel()
 
 		want := errors.New("io")
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return nil, want
 		}, broker.DefaultConfirmTimeout)
@@ -220,8 +249,7 @@ func TestPublishErrorPaths(t *testing.T) {
 		t.Parallel()
 
 		want := errors.New("confirm closed")
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return stubWaiter{err: want}, nil
 		}, broker.DefaultConfirmTimeout)
@@ -239,8 +267,7 @@ func TestPublishErrorPaths(t *testing.T) {
 	t.Run("invalid job", func(t *testing.T) {
 		t.Parallel()
 
-		pub := broker.NewPublisher(func(
-			context.Context, string, string, amqp.Publishing,
+		pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			t.Fatal("must not publish")
 
@@ -254,26 +281,31 @@ func TestPublishErrorPaths(t *testing.T) {
 	})
 }
 
-func TestPublishDLQValidatesBody(t *testing.T) {
+func TestPublishDLQValidatesBodyAndTypedHelpers(t *testing.T) {
 	t.Parallel()
 
-	var key string
+	var (
+		key  string
+		body []byte
+	)
+
 	pub := broker.NewPublisher(func(
 		_ context.Context,
 		_, routing string,
-		_ amqp.Publishing,
+		msg amqp.Publishing,
 	) (broker.ConfirmWaiter, error) {
 		key = routing
+		body = msg.Body
 
 		return stubWaiter{acked: true}, nil
 	}, broker.DefaultConfirmTimeout)
 
-	body, err := broker.MarshalGhostDLQ(testJobID)
+	ghostBody, err := broker.MarshalGhostDLQ(testJobID)
 	if err != nil {
 		t.Fatalf("ghost: %v", err)
 	}
 
-	err = pub.PublishDLQ(t.Context(), body)
+	err = pub.PublishDLQ(t.Context(), ghostBody)
 	if err != nil {
 		t.Fatalf("PublishDLQ: %v", err)
 	}
@@ -286,6 +318,51 @@ func TestPublishDLQValidatesBody(t *testing.T) {
 	if err == nil {
 		t.Fatal("invalid dlq must not publish")
 	}
+
+	if err = pub.PublishKnownDLQ(t.Context(), testJobID, 2, "terminal_http"); err != nil {
+		t.Fatalf("PublishKnownDLQ: %v", err)
+	}
+
+	parsed, err := broker.ParseDLQ(body)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if parsed.JobID != testJobID ||
+		parsed.Reason != "terminal_http" || parsed.Cycle == nil || *parsed.Cycle != 2 {
+		t.Fatalf("known dlq = %+v err=%v", parsed, err)
+	}
+
+	if err = pub.PublishKnownDLQ(t.Context(), "bad", 0, "terminal_http"); !errors.Is(err, broker.ErrInvalidJobID) {
+		t.Fatalf("invalid known dlq = %v", err)
+	}
+
+	if err = pub.PublishGhostDLQ(t.Context(), testJobID); err != nil {
+		t.Fatalf("PublishGhostDLQ: %v", err)
+	}
+
+	parsed, err = broker.ParseDLQ(body)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if parsed.JobID != testJobID || parsed.Reason != "missing_document" {
+		t.Fatalf("ghost dlq = %+v err=%v", parsed, err)
+	}
+
+	if err = pub.PublishGhostDLQ(t.Context(), "bad"); !errors.Is(err, broker.ErrInvalidJobID) {
+		t.Fatalf("invalid ghost dlq = %v", err)
+	}
+
+	if err = pub.PublishMalformedDLQ(t.Context(), []byte(`{bad`)); err != nil {
+		t.Fatalf("PublishMalformedDLQ: %v", err)
+	}
+
+	parsed, err = broker.ParseDLQ(body)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if parsed.Reason != "malformed_message" || parsed.BodySize == nil || *parsed.BodySize != 4 {
+		t.Fatalf("malformed dlq = %+v err=%v", parsed, err)
+	}
 }
 
 func TestPublishMutexSerializesWait(t *testing.T) {
@@ -295,7 +372,7 @@ func TestPublishMutexSerializesWait(t *testing.T) {
 	var peak atomic.Int32
 
 	pub := broker.NewPublisher(func(
-		ctx context.Context,
+		_ context.Context,
 		_, _ string,
 		_ amqp.Publishing,
 	) (broker.ConfirmWaiter, error) {
@@ -328,21 +405,151 @@ func TestPublishMutexSerializesWait(t *testing.T) {
 	waitGroup.Wait()
 
 	if peak.Load() != 1 {
-		t.Fatalf("peak inflight = %d, want 1 (publish mutex)", peak.Load())
+		t.Fatalf("peak inflight = %d, want 1 (publish semaphore)", peak.Load())
 	}
 }
 
-func TestPublisherFromChannelConstructs(t *testing.T) {
+func TestPublishSemaphoreCtxCancelAndTimeout(t *testing.T) {
 	t.Parallel()
 
-	_ = broker.PublisherFromChannel(nil, 0)
+	waiter := &blockingWaiter{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		acked:   true,
+	}
+
+	pub := broker.NewPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
+	) (broker.ConfirmWaiter, error) {
+		return waiter, nil
+	}, 200*time.Millisecond)
+
+	firstDone := make(chan error, 1)
+
+	go func() {
+		firstDone <- pub.PublishJob(t.Context(), broker.QueueJobs, testJobID)
+	}()
+
+	<-waiter.entered
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	start := time.Now()
+	err := pub.PublishJob(cancelCtx, broker.QueueJobs, testJobID)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, broker.ErrConfirmTimeout) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter err = %v, want ErrConfirmTimeout wrapping context.Canceled", err)
+	}
+
+	if elapsed > 50*time.Millisecond {
+		t.Fatalf("canceled waiter blocked %v on semaphore", elapsed)
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer shortCancel()
+
+	err = pub.PublishJob(shortCtx, broker.QueueJobs, testJobID)
+	if !errors.Is(err, broker.ErrConfirmTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("timed out waiter err = %v, want ErrConfirmTimeout wrapping context.DeadlineExceeded", err)
+	}
+
+	close(waiter.release)
+	if err = <-firstDone; err != nil {
+		t.Fatalf("first caller err = %v, want nil", err)
+	}
+}
+
+func TestPublishNotifyReturnReturnsErrUnroutable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("return before confirm ack", func(t *testing.T) {
+		t.Parallel()
+
+		retCh := make(chan amqp.Return, 2)
+		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		) (broker.ConfirmWaiter, error) {
+			retCh <- amqp.Return{
+				ReplyCode:  312,
+				ReplyText:  "NO_ROUTE",
+				Exchange:   broker.QueueJobs,
+				RoutingKey: broker.QueueJobs,
+			}
+
+			return stubWaiter{acked: true}, nil
+		}, retCh, broker.DefaultConfirmTimeout)
+
+		err := pub.PublishJob(t.Context(), broker.QueueJobs, testJobID)
+		if !errors.Is(err, broker.ErrUnroutable) {
+			t.Fatalf("err = %v, want ErrUnroutable", err)
+		}
+	})
+
+	t.Run("return while confirm blocks", func(t *testing.T) {
+		t.Parallel()
+
+		retCh := make(chan amqp.Return, 1)
+		waiter := &blockingWaiter{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			acked:   true,
+		}
+		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		) (broker.ConfirmWaiter, error) {
+			return waiter, nil
+		}, retCh, broker.DefaultConfirmTimeout)
+
+		go func() {
+			<-waiter.entered
+			retCh <- amqp.Return{ReplyCode: 312, ReplyText: "NO_ROUTE"}
+		}()
+
+		err := pub.PublishJob(t.Context(), broker.QueueJobs, testJobID)
+		if !errors.Is(err, broker.ErrUnroutable) {
+			t.Fatalf("err = %v, want ErrUnroutable", err)
+		}
+	})
+
+	t.Run("stale return drained before next publish", func(t *testing.T) {
+		t.Parallel()
+
+		retCh := make(chan amqp.Return, 2)
+		retCh <- amqp.Return{ReplyCode: 312, ReplyText: "STALE"}
+
+		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		) (broker.ConfirmWaiter, error) {
+			return stubWaiter{acked: true}, nil
+		}, retCh, broker.DefaultConfirmTimeout)
+
+		err := pub.PublishJob(t.Context(), broker.QueueJobs, testJobID)
+		if err != nil {
+			t.Fatalf("PublishJob after stale return = %v, want nil", err)
+		}
+	})
+
+	t.Run("closed return channel falls back to confirm", func(t *testing.T) {
+		t.Parallel()
+
+		retCh := make(chan amqp.Return)
+		close(retCh)
+
+		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		) (broker.ConfirmWaiter, error) {
+			return stubWaiter{acked: true}, nil
+		}, retCh, broker.DefaultConfirmTimeout)
+
+		err := pub.PublishJob(t.Context(), broker.QueueJobs, testJobID)
+		if err != nil {
+			t.Fatalf("PublishJob with closed return channel = %v, want nil", err)
+		}
+	})
 }
 
 func (fake *fakeConfirmChannel) PublishWithDeferredConfirmWithContext(
 	_ context.Context,
 	exchange, key string,
 	mandatory, immediate bool,
-	_ amqp.Publishing, //nolint:gocritic // hugeParam: mirrors the amqp091-go channel signature.
+	_ amqp.Publishing,
 ) (*amqp.DeferredConfirmation, error) {
 	fake.call = confirmCall{exchange: exchange, key: key, mandatory: mandatory, immediate: immediate, seen: true}
 
@@ -372,7 +579,7 @@ func TestPublishConfirmedMandatoryNotImmediate(t *testing.T) {
 	}
 
 	if !fake.call.mandatory {
-		t.Fatal("mandatory = false, want true (ADR-004 confirm-publish; matches PublisherFromChannel)")
+		t.Fatal("mandatory = false, want true (ADR-004 confirm-publish)")
 	}
 
 	if fake.call.immediate {
@@ -426,5 +633,10 @@ func TestLazyPublisherNilChannelIsUnavailable(t *testing.T) {
 
 	if errors.Is(err, broker.ErrNoConfirm) || errors.Is(err, broker.ErrURI) {
 		t.Fatal("unavailable must not alias ErrNoConfirm or ErrURI")
+	}
+
+	nilFnPub := broker.LazyPublisher(nil, broker.DefaultConfirmTimeout)
+	if err = nilFnPub.PublishJob(t.Context(), broker.QueueJobs, testJobID); !errors.Is(err, broker.ErrUnavailable) {
+		t.Fatalf("nil fn err = %v, want ErrUnavailable", err)
 	}
 }

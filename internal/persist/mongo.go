@@ -15,7 +15,77 @@ import (
 	"github.com/flexer2006/hopper/internal/domain"
 )
 
-type mongoColl struct{ coll *mongo.Collection }
+type driverColl interface {
+	insertOne(ctx context.Context, doc any) error
+	findOne(ctx context.Context, filter any, opts *options.FindOneOptionsBuilder, dst any) error
+	findOneAndUpdate(
+		ctx context.Context,
+		filter, update any,
+		opts *options.FindOneAndUpdateOptionsBuilder,
+		dst any,
+	) error
+	findAll(ctx context.Context, filter any, opts *options.FindOptionsBuilder, dst any) error
+}
+
+type realDriverColl struct{ coll *mongo.Collection }
+
+type mongoColl struct{ coll driverColl }
+
+func (r realDriverColl) insertOne(ctx context.Context, doc any) error {
+	_, err := r.coll.InsertOne(ctx, doc)
+
+	return err //nolint:wrapcheck // mapped by MapDriverError in mongoColl
+}
+
+func (r realDriverColl) findOne(
+	ctx context.Context,
+	filter any,
+	opts *options.FindOneOptionsBuilder,
+	dst any,
+) error {
+	if opts == nil {
+		return r.coll.FindOne(ctx, filter).Decode(dst) //nolint:wrapcheck // mapped by MapDriverError
+	}
+
+	return r.coll.FindOne(ctx, filter, opts).Decode(dst) //nolint:wrapcheck // mapped by MapDriverError
+}
+
+func (r realDriverColl) findOneAndUpdate(
+	ctx context.Context,
+	filter, update any,
+	opts *options.FindOneAndUpdateOptionsBuilder,
+	dst any,
+) error {
+	if opts == nil {
+		return r.coll.FindOneAndUpdate(ctx, filter, update).Decode(dst) //nolint:wrapcheck // mapped by MapDriverError
+	}
+
+	return r.coll.FindOneAndUpdate(ctx, filter, update, opts).Decode(dst) //nolint:wrapcheck // mapped by MapDriverError
+}
+
+func (r realDriverColl) findAll(
+	ctx context.Context,
+	filter any,
+	opts *options.FindOptionsBuilder,
+	dst any,
+) error {
+	var (
+		cur *mongo.Cursor
+		err error
+	)
+
+	if opts == nil {
+		cur, err = r.coll.Find(ctx, filter)
+	} else {
+		cur, err = r.coll.Find(ctx, filter, opts)
+	}
+
+	if err != nil {
+		return err //nolint:wrapcheck // mapped by MapDriverError
+	}
+
+	return cur.All(ctx, dst) //nolint:wrapcheck // mapped by MapDriverError
+}
 
 func MapDriverError(op string, err error) error {
 	if err == nil {
@@ -34,23 +104,28 @@ func MapDriverError(op string, err error) error {
 }
 
 func (c *mongoColl) insert(ctx context.Context, doc *jobDoc) error {
-	_, err := c.coll.InsertOne(ctx, doc)
-
-	return MapDriverError("insert", err)
+	return MapDriverError("insert", c.coll.insertOne(ctx, doc))
 }
 
 func (c *mongoColl) byID(ctx context.Context, id string) (jobDoc, error) {
-	return c.findOne(ctx, bson.D{{Key: fID, Value: id}})
+	return c.findOne(ctx, bson.D{{Key: fID, Value: id}}, nil)
 }
 
 func (c *mongoColl) byProducerKey(ctx context.Context, key string) (jobDoc, error) {
-	return c.findOne(ctx, bson.D{{Key: "producer_idempotency_key", Value: key}})
+	return c.findOne(ctx, bson.D{{Key: "producer_idempotency_key", Value: key}}, producerKeyProj())
 }
 
-func (c *mongoColl) findOne(ctx context.Context, filter bson.D) (jobDoc, error) {
-	var doc jobDoc
+func (c *mongoColl) findOne(ctx context.Context, filter, projection bson.D) (jobDoc, error) {
+	var (
+		doc  jobDoc
+		opts *options.FindOneOptionsBuilder
+	)
 
-	err := c.coll.FindOne(ctx, filter).Decode(&doc)
+	if len(projection) > 0 {
+		opts = options.FindOne().SetProjection(projection)
+	}
+
+	err := c.coll.findOne(ctx, filter, opts, &doc)
 	if err != nil {
 		return jobDoc{}, MapDriverError("find", err)
 	}
@@ -58,12 +133,20 @@ func (c *mongoColl) findOne(ctx context.Context, filter bson.D) (jobDoc, error) 
 	return doc, nil
 }
 
-func (c *mongoColl) findAndUpdate(ctx context.Context, filter bson.D, pipeline mongo.Pipeline) (jobDoc, error) {
+func (c *mongoColl) findAndUpdate(
+	ctx context.Context,
+	filter bson.D,
+	pipeline mongo.Pipeline,
+	projection bson.D,
+) (jobDoc, error) {
 	opts := options.FindOneAndUpdate().SetReturnDocument(options.After)
+	if len(projection) > 0 {
+		opts = opts.SetProjection(projection)
+	}
 
 	var doc jobDoc
 
-	err := c.coll.FindOneAndUpdate(ctx, filter, pipeline, opts).Decode(&doc)
+	err := c.coll.findOneAndUpdate(ctx, filter, pipeline, opts, &doc)
 	if err != nil {
 		return jobDoc{}, MapDriverError("findAndUpdate", err)
 	}
@@ -72,16 +155,25 @@ func (c *mongoColl) findAndUpdate(ctx context.Context, filter bson.D, pipeline m
 }
 
 func (c *mongoColl) claimDue(ctx context.Context, id, worker, fence string, lease time.Duration) (jobDoc, error) {
-	return c.findAndUpdate(ctx, ClaimDueFilter(id), ClaimDuePipeline(fence, worker, lease.Milliseconds()))
+	return c.findAndUpdate(ctx, ClaimDueFilter(id), ClaimDuePipeline(fence, worker, lease.Milliseconds()), nil)
 }
 
 func (c *mongoColl) capDead(ctx context.Context, id string) (jobDoc, error) {
-	return c.findAndUpdate(ctx, CapDeadFilter(id), CapDeadPipeline())
+	return c.findAndUpdate(ctx, CapDeadFilter(id), CapDeadPipeline(), intentPostProj())
 }
 
-//nolint:gocritic // hugeParam: deliver.OutcomeIn
 func (c *mongoColl) outcome(ctx context.Context, in deliver.OutcomeIn) (jobDoc, error) {
-	doc, err := c.findAndUpdate(ctx, OutcomeFilter(in.ID, in.FenceToken, in.Cycle), OutcomePipeline(in))
+	proj := intentPostProj()
+	if in.Status == domain.StatusSucceeded {
+		proj = idProj()
+	}
+
+	doc, err := c.findAndUpdate(
+		ctx,
+		OutcomeFilter(in.ID, in.FenceToken, in.Cycle, in.Generation),
+		OutcomePipeline(in),
+		proj,
+	)
 	if errors.Is(err, ErrNotFound) {
 		return jobDoc{}, ErrStaleFence
 	}
@@ -90,7 +182,7 @@ func (c *mongoColl) outcome(ctx context.Context, in deliver.OutcomeIn) (jobDoc, 
 }
 
 func (c *mongoColl) markPublished(ctx context.Context, id string, generation int) (jobDoc, error) {
-	doc, err := c.findAndUpdate(ctx, MarkPublishedFilter(id, generation), MarkPublishedPipeline())
+	doc, err := c.findAndUpdate(ctx, MarkPublishedFilter(id, generation), MarkPublishedPipeline(), idProj())
 	if err == nil {
 		return doc, nil
 	}
@@ -99,7 +191,7 @@ func (c *mongoColl) markPublished(ctx context.Context, id string, generation int
 		return jobDoc{}, err
 	}
 
-	existing, findErr := c.byID(ctx, id)
+	existing, findErr := c.findOne(ctx, bson.D{{Key: fID, Value: id}}, dispatchCheckProj())
 	if findErr != nil {
 		return jobDoc{}, findErr
 	}
@@ -112,16 +204,16 @@ func (c *mongoColl) markPublished(ctx context.Context, id string, generation int
 }
 
 func (c *mongoColl) recoverLease(ctx context.Context, id string) (jobDoc, error) {
-	return c.findAndUpdate(ctx, LeaseFilter(id), LeaseRecoverPipeline())
+	return c.findAndUpdate(ctx, LeaseFilter(id), LeaseRecoverPipeline(), idProj())
 }
 
 func (c *mongoColl) replay(ctx context.Context, id, by string) (jobDoc, error) {
-	doc, err := c.findAndUpdate(ctx, ReplayFilter(id), ReplayPipeline(by))
+	doc, err := c.findAndUpdate(ctx, ReplayFilter(id), ReplayPipeline(by), replayPostProj())
 	if !errors.Is(err, ErrNotFound) {
 		return doc, err
 	}
 
-	existing, findErr := c.byID(ctx, id)
+	existing, findErr := c.findOne(ctx, bson.D{{Key: fID, Value: id}}, statusProj())
 	if findErr != nil {
 		return jobDoc{}, findErr
 	}
@@ -134,7 +226,7 @@ func (c *mongoColl) replay(ctx context.Context, id, by string) (jobDoc, error) {
 }
 
 func (c *mongoColl) skipReason(ctx context.Context, id string) error {
-	doc, err := c.byID(ctx, id)
+	doc, err := c.findOne(ctx, bson.D{{Key: fID, Value: id}}, statusProj())
 	if err != nil {
 		return err
 	}
@@ -152,7 +244,7 @@ func (c *mongoColl) skipReason(ctx context.Context, id string) error {
 }
 
 func (c *mongoColl) runningSkip(ctx context.Context, id string) error {
-	_, err := c.findOne(ctx, LeaseHeldFilter(id))
+	_, err := c.findOne(ctx, LeaseHeldFilter(id), idProj())
 	if err == nil {
 		return ErrLeaseHeld
 	}
@@ -165,7 +257,7 @@ func (c *mongoColl) runningSkip(ctx context.Context, id string) error {
 }
 
 func (c *mongoColl) queuedSkip(ctx context.Context, id string) error {
-	_, err := c.findOne(ctx, NotDueFilter(id))
+	_, err := c.findOne(ctx, NotDueFilter(id), idProj())
 	if err == nil {
 		return ErrNotDue
 	}
@@ -178,39 +270,59 @@ func (c *mongoColl) queuedSkip(ctx context.Context, id string) error {
 }
 
 func (c *mongoColl) listPending(ctx context.Context, limit int) ([]jobDoc, error) {
-	return c.findList(ctx, PendingFilter(), limit)
+	opts := options.Find().
+		SetLimit(int64(limit)).
+		SetSort(bson.D{{Key: fDispatchCreatedAt, Value: 1}}).
+		SetProjection(pendingProj())
+
+	return c.findDocs(ctx, PendingFilter(), opts)
 }
 
 func (c *mongoColl) listExpiredLeases(ctx context.Context, limit int) ([]jobDoc, error) {
 	opts := options.Find().
 		SetLimit(int64(limit)).
-		SetProjection(bson.D{{Key: "_id", Value: 1}})
+		SetProjection(idProj())
 
-	cur, err := c.coll.Find(ctx, LeaseScanFilter(), opts)
-	if err != nil {
-		return nil, MapDriverError("find", err)
-	}
-
-	return decodeAll(ctx, cur)
+	return c.findDocs(ctx, LeaseScanFilter(), opts)
 }
 
 func (c *mongoColl) listDueHealing(ctx context.Context, age time.Duration, limit int) ([]jobDoc, error) {
-	return c.findList(ctx, HealingFilter(age.Milliseconds()), limit)
+	opts := options.Find().
+		SetLimit(int64(limit)).
+		SetProjection(healingProj())
+
+	return c.findDocs(ctx, HealingFilter(age.Milliseconds()), opts)
 }
 
 func (c *mongoColl) listDead(ctx context.Context, limit int) ([]jobDoc, error) {
-	opts := options.Find().SetLimit(int64(limit)).SetSort(bson.D{{Key: fUpdatedAt, Value: -1}})
+	opts := options.Find().
+		SetLimit(int64(limit)).
+		SetSort(bson.D{{Key: fUpdatedAt, Value: -1}}).
+		SetProjection(deadListProj())
 
-	cur, err := c.coll.Find(ctx, bson.D{{Key: fStatus, Value: string(domain.StatusDead)}}, opts)
-	if err != nil {
-		return nil, MapDriverError("find", err)
-	}
-
-	return decodeAll(ctx, cur)
+	return c.findDocs(ctx, bson.D{{Key: fStatus, Value: string(domain.StatusDead)}}, opts)
 }
 
 func (c *mongoColl) promoteDueRetry(ctx context.Context, id string, generation int) (jobDoc, error) {
-	return c.findAndUpdate(ctx, PromoteDueRetryFilter(id, generation), EnqueuePendingPipeline())
+	doc, err := c.findAndUpdate(ctx, PromoteDueRetryFilter(id, generation), EnqueuePendingPipeline(), casIntentProj())
+	if err == nil {
+		return doc, nil
+	}
+
+	if !errors.Is(err, ErrNotFound) {
+		return jobDoc{}, err
+	}
+
+	_, notDueErr := c.findOne(ctx, NotDueRetryFilter(id, generation), idProj())
+	if notDueErr == nil {
+		return jobDoc{}, ErrRetryNotDue
+	}
+
+	if !errors.Is(notDueErr, ErrNotFound) {
+		return jobDoc{}, notDueErr
+	}
+
+	return jobDoc{}, ErrNotFound
 }
 
 func (c *mongoColl) startHealing(ctx context.Context, id string, generation int, age time.Duration) (jobDoc, error) {
@@ -218,27 +330,99 @@ func (c *mongoColl) startHealing(ctx context.Context, id string, generation int,
 		ctx,
 		HealPublishedFilter(id, generation, age.Milliseconds()),
 		EnqueuePendingPipeline(),
+		casIntentProj(),
 	)
 }
 
-func (c *mongoColl) findList(ctx context.Context, filter bson.D, limit int) ([]jobDoc, error) {
-	opts := options.Find().SetLimit(int64(limit))
+func (c *mongoColl) findDocs(ctx context.Context, filter bson.D, opts *options.FindOptionsBuilder) ([]jobDoc, error) {
+	docs := make([]jobDoc, 0)
 
-	cur, err := c.coll.Find(ctx, filter, opts)
+	err := c.coll.findAll(ctx, filter, opts, &docs)
 	if err != nil {
 		return nil, MapDriverError("find", err)
 	}
 
-	return decodeAll(ctx, cur)
+	return docs, nil
 }
 
-func decodeAll(ctx context.Context, cur *mongo.Cursor) ([]jobDoc, error) {
-	docs := make([]jobDoc, 0)
+func idProj() bson.D { return bson.D{{Key: fID, Value: 1}} }
 
-	err := cur.All(ctx, &docs)
-	if err != nil {
-		return nil, MapDriverError("find all", err)
+func statusProj() bson.D { return bson.D{{Key: fID, Value: 1}, {Key: fStatus, Value: 1}} }
+
+func dispatchCheckProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: fDispatchGen, Value: 1},
+		{Key: fDispatchStatus, Value: 1},
 	}
+}
 
-	return docs, nil
+func producerKeyProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: "request_hash", Value: 1},
+		{Key: fStatus, Value: 1},
+		{Key: fDispatchStatus, Value: 1},
+		{Key: fDispatchQueue, Value: 1},
+		{Key: fDispatchIntent, Value: 1},
+		{Key: fDispatchGen, Value: 1},
+	}
+}
+
+func replayPostProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: fStatus, Value: 1},
+		{Key: fCycle, Value: 1},
+		{Key: fDispatchGen, Value: 1},
+	}
+}
+
+func casIntentProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: fCycle, Value: 1},
+		{Key: fDispatch, Value: 1},
+	}
+}
+
+func intentPostProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: fCycle, Value: 1},
+		{Key: fDispatch, Value: 1},
+		{Key: fAttempts, Value: bson.D{{Key: opSlice, Value: -1}}},
+	}
+}
+
+func healingProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: fCycle, Value: 1},
+		{Key: fDispatchQueue, Value: 1},
+		{Key: fDispatchIntent, Value: 1},
+		{Key: fDispatchGen, Value: 1},
+		{Key: fDispatchNotBefore, Value: 1},
+	}
+}
+
+func pendingProj() bson.D {
+	return bson.D{
+		{Key: fID, Value: 1},
+		{Key: fCycle, Value: 1},
+		{Key: fDispatchQueue, Value: 1},
+		{Key: fDispatchIntent, Value: 1},
+		{Key: fDispatchGen, Value: 1},
+		{Key: fDispatchNotBefore, Value: 1},
+		{Key: fAttempts, Value: bson.D{{Key: opSlice, Value: -1}}},
+	}
+}
+
+func deadListProj() bson.D {
+	return bson.D{
+		{Key: fPayload, Value: 0},
+		{Key: fAttempts, Value: 0},
+		{Key: fDispatchHistory, Value: 0},
+		{Key: fReplayHistory, Value: 0},
+	}
 }

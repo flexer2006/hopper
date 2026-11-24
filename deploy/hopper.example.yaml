@@ -1,5 +1,5 @@
 api_token: "REPLACE_ME.32byte-min_Token~Example!"
-mongo_uri: "mongodb://mongo:27017/?replicaSet=rs0"
+mongo_uri: "mongodb://hopper:REPLACE_ME.Mongo-Pass~Example!@mongo:27017/hopper?replicaSet=rs0&authSource=hopper"
 amqp_uri: "amqp://hopper:REPLACE_ME.Amqp-Pass~Example!@rabbitmq:5672/"
 
 http_addr: ":9999"

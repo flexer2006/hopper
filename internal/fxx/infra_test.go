@@ -1,12 +1,15 @@
-package fboot_test
+package fxx_test
 
 import (
 	"errors"
 	"testing"
 	"time"
 
+	"go.uber.org/fx"
+	"go.uber.org/goleak"
+
 	"github.com/flexer2006/hopper/internal/broker"
-	"github.com/flexer2006/hopper/internal/fxx/fboot"
+	"github.com/flexer2006/hopper/internal/fxx"
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/platform"
 )
@@ -17,13 +20,17 @@ const (
 	validAMQPURI       = "amqp://rabbitmq:5672/"
 )
 
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
 func TestRequireInfrastructure(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		cfg  *platform.Config
+	tests := [...]struct {
 		want error
 		name string
+		cfg  *platform.Config
 	}{
 		{
 			name: "nil config",
@@ -74,7 +81,7 @@ func TestRequireInfrastructure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := fboot.RequireInfrastructure(tc.cfg)
+			err := fxx.RequireInfrastructure(tc.cfg)
 			if tc.want == nil {
 				if err != nil {
 					t.Fatalf("RequireInfrastructure() err = %v", err)
@@ -87,5 +94,33 @@ func TestRequireInfrastructure(t *testing.T) {
 				t.Fatalf("RequireInfrastructure() err = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestValidateInfrastructureRunsBeforeModuleInvokes(t *testing.T) {
+	t.Parallel()
+
+	invoked := false
+
+	app := fx.New(
+		fx.NopLogger,
+		fx.Supply(&platform.Config{
+			MongoURI: standaloneMongoURI,
+			AMQPURI:  validAMQPURI,
+		}),
+		fx.Module("child",
+			fx.Invoke(func(_ *platform.Config) {
+				invoked = true
+			}),
+		),
+		fx.Decorate(fxx.ValidateInfrastructure),
+	)
+
+	if !errors.Is(app.Err(), persist.ErrStandalone) {
+		t.Fatalf("app.Err() = %v, want ErrStandalone", app.Err())
+	}
+
+	if invoked {
+		t.Fatal("child module invoke ran before ValidateInfrastructure rejected config")
 	}
 }

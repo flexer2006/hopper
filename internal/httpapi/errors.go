@@ -20,6 +20,7 @@ const (
 	codeServiceUnavailable = "service_unavailable"
 	codeRateLimited        = "rate_limited"
 	codeIdempotency        = "idempotency_conflict"
+	codeInternal           = "internal_error"
 	contentTypeJSON        = "application/json"
 )
 

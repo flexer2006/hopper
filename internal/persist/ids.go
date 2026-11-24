@@ -4,13 +4,10 @@ import "time"
 
 const (
 	defaultLease       = 30 * time.Second
-	leaseMargin        = 5 * time.Second
 	maxPayloadBytes    = 262144
 	maxProducerKey     = 256
 	maxClaimedBy       = 128
 	maxReplayBy        = 128
-	hexIDLen           = 24
-	hexHashLen         = 64
 	fenceBytes         = 16
 	dispatchHistoryCap = 50
 	replayHistoryCap   = 20
@@ -19,22 +16,29 @@ const (
 	defaultScanLimit   = 64
 	maxScanLimit       = 256
 	serverNow          = "$$NOW"
+	opRemove           = "$$REMOVE"
 	fID                = "_id"
 	fStatus            = "status"
 	fNotBefore         = "not_before"
 	fFenceToken        = "fence_token"
 	fClaimExpiresAt    = "claim_expires_at"
 	fUpdatedAt         = "updated_at"
+	fPayload           = "payload"
 	fDispatchStatus    = "dispatch.status"
 	fDispatchHistory   = "dispatch_history"
+	fReplayHistory     = "replay_history"
 	fDispatch          = "dispatch"
 	fDispatchGen       = "dispatch.generation"
 	fDispatchIntent    = "dispatch.intent"
+	fDispatchQueue     = "dispatch.queue"
+	fDispatchNotBefore = "dispatch.not_before"
+	fDispatchCreatedAt = "dispatch.created_at"
 	fPublishedAt       = "dispatch.published_at"
 	fCycle             = "cycle"
 	fAttempts          = "attempts"
 	pathCycle          = "$cycle"
 	pathAttempts       = "$attempts"
+	pathNotBefore      = "$not_before"
 	pathClaimExpiresAt = "$claim_expires_at"
 	opExpr             = "$expr"
 	opAdd              = "$add"
@@ -45,19 +49,5 @@ const (
 	opExists           = "$exists"
 	opConcatArrays     = "$concatArrays"
 	opIfNull           = "$ifNull"
+	opSlice            = "$slice"
 )
-
-func validHex(value string, n int) bool {
-	if len(value) != n {
-		return false
-	}
-
-	for i := range n {
-		c := value[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-
-	return true
-}

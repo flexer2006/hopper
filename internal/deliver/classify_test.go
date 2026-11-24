@@ -2,8 +2,10 @@ package deliver_test
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -53,23 +55,87 @@ func TestClassifyPostSuccessAndTerminal(t *testing.T) {
 	if kind != domain.OutcomeFailure || class != domain.ClassRetryable || detail == "" {
 		t.Fatalf("invalid status = %s %s %q", kind, class, detail)
 	}
+
+	kind, class, detail = deliver.ClassifyPost(
+		deliver.HTTPResult{
+			StatusCode: http.StatusOK,
+			BytesRead:  1 << 20,
+			Truncated:  true,
+			BodyErr:    deliver.ErrBodyLimit,
+		},
+		nil,
+	)
+	if kind != domain.OutcomeSuccess || class != "" || !strings.Contains(detail, "200") {
+		t.Fatalf("200 + ErrBodyLimit = %s %s %q", kind, class, detail)
+	}
+
+	kind, class, detail = deliver.ClassifyPost(
+		deliver.HTTPResult{StatusCode: http.StatusCreated, BodyErr: io.ErrUnexpectedEOF},
+		nil,
+	)
+	if kind != domain.OutcomeSuccess || class != "" || !strings.Contains(detail, "201") {
+		t.Fatalf("201 + EOF = %s %s %q", kind, class, detail)
+	}
+
+	kind, class, detail = deliver.ClassifyPost(
+		deliver.HTTPResult{
+			StatusCode: http.StatusNotFound,
+			BytesRead:  1 << 20,
+			Truncated:  true,
+			BodyErr:    deliver.ErrBodyLimit,
+		},
+		nil,
+	)
+	if kind != domain.OutcomeFailure || class != domain.ClassTerminalHTTP ||
+		!strings.Contains(detail, "404") || !strings.Contains(detail, "1 MiB") {
+		t.Fatalf("404 + ErrBodyLimit = %s %s %q", kind, class, detail)
+	}
+
+	kind, class, detail = deliver.ClassifyPost(
+		deliver.HTTPResult{StatusCode: http.StatusNotFound, BytesRead: 1 << 20, Truncated: true},
+		nil,
+	)
+	if kind != domain.OutcomeFailure || class != domain.ClassTerminalHTTP ||
+		!strings.Contains(detail, "404") || !strings.Contains(detail, "1 MiB") {
+		t.Fatalf("404 + Truncated = %s %s %q", kind, class, detail)
+	}
+
+	kind, class, detail = deliver.ClassifyPost(
+		deliver.HTTPResult{StatusCode: http.StatusServiceUnavailable, BodyErr: io.ErrUnexpectedEOF},
+		nil,
+	)
+	if kind != domain.OutcomeFailure || class != domain.ClassRetryable ||
+		!strings.Contains(detail, "503") || !strings.Contains(detail, io.ErrUnexpectedEOF.Error()) {
+		t.Fatalf("503 + EOF = %s %s %q", kind, class, detail)
+	}
+
+	kind, class, detail = deliver.ClassifyPost(
+		deliver.HTTPResult{BodyErr: deliver.ErrBodyLimit},
+		nil,
+	)
+	if kind != domain.OutcomeFailure || class != domain.ClassRetryable || detail == "" {
+		t.Fatalf("zero status + BodyErr = %s %s %q", kind, class, detail)
+	}
 }
 
 func TestClassifyLocalSentinels(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
+	cases := [...]struct {
 		err   error
 		class domain.FailureClass
 	}{
-		{deliver.ErrBlocked, domain.ClassNonRetryableLocal},
-		{deliver.ErrEmptyDNS, domain.ClassNonRetryableLocal},
-		{deliver.ErrInvalidHTTP, domain.ClassNonRetryableLocal},
-		{domain.ErrInvalidTarget, domain.ClassNonRetryableLocal},
-		{deliver.ErrBodyLimit, domain.ClassRetryable},
-		{errors.New("dial tcp"), domain.ClassRetryable},
-		{&net.DNSError{IsNotFound: true, Err: "no such host"}, domain.ClassNonRetryableLocal},
-		{&net.DNSError{IsTimeout: true, Err: "timeout"}, domain.ClassRetryable},
+		{err: deliver.ErrBlocked, class: domain.ClassNonRetryableLocal},
+		{err: deliver.ErrEmptyDNS, class: domain.ClassNonRetryableLocal},
+		{err: deliver.ErrInvalidHTTP, class: domain.ClassNonRetryableLocal},
+		{err: domain.ErrInvalidTarget, class: domain.ClassNonRetryableLocal},
+		{err: domain.ErrHTTPForbidden, class: domain.ClassNonRetryableLocal},
+		{err: deliver.ErrMalformedPayload, class: domain.ClassNonRetryableLocal},
+		{err: deliver.ErrBodyLimit, class: domain.ClassRetryable},
+		{err: errors.New("dial tcp"), class: domain.ClassRetryable},
+		{err: &net.DNSError{IsNotFound: true, Err: "no such host"}, class: domain.ClassNonRetryableLocal},
+		{err: &net.DNSError{IsTimeout: true, Err: "timeout"}, class: domain.ClassRetryable},
+		{err: &net.DNSError{Err: "servfail"}, class: domain.ClassRetryable},
 	}
 
 	for i, tc := range cases {

@@ -13,7 +13,7 @@ import (
 func TestPinDialRejectsNetworkAndAddr(t *testing.T) {
 	t.Parallel()
 
-	dial := New().pinDial("8.8.8.8:80")
+	dial := NewWithLimits(0, 0).pinDial("8.8.8.8:80")
 
 	_, err := dial(t.Context(), "udp", "8.8.8.8:80")
 	if !errors.Is(err, errDialMismatch) {
@@ -57,7 +57,7 @@ func TestDialTCPDefaultDialer(t *testing.T) {
 		}
 	}()
 
-	conn, err := New().dialTCP(t.Context(), "tcp", ln.Addr().String())
+	conn, err := NewWithLimits(0, 0).dialTCP(t.Context(), "tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestDialTCPDefaultDialer(t *testing.T) {
 func TestLookupHostDefaultResolver(t *testing.T) {
 	t.Parallel()
 
-	addrs, err := New().lookupHost(t.Context(), "localhost")
+	addrs, err := NewWithLimits(0, 0).lookupHost(t.Context(), "localhost")
 	if err != nil {
 		t.Log(err)
 
@@ -93,7 +93,12 @@ func TestParseAddrPortRejectsOverflow(t *testing.T) {
 
 	_, err := parseAddrPort(netip.MustParseAddr("8.8.8.8"), "70000")
 	if !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("err = %v", err)
+		t.Fatalf("overflow err = %v", err)
+	}
+
+	_, err = parseAddrPort(netip.MustParseAddr("8.8.8.8"), "0")
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("zero port err = %v", err)
 	}
 }
 

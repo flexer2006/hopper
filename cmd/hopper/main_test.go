@@ -2,37 +2,64 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
-	"go.uber.org/goleak"
-
-	"github.com/flexer2006/hopper/internal/platform"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
-func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
-}
+func TestMain(m *testing.M) { testutil.VerifyTestMain(m) }
 
 func TestRunModes(t *testing.T) {
-	if err := run([]string{"--help"}); err != nil {
-		t.Fatalf("run(--help) = %v, want nil", err)
+	for _, helpArg := range [...]string{"-h", "--help", "help"} {
+		if err := run([]string{helpArg}); err != nil {
+			t.Fatalf("run(%q) = %v, want nil", helpArg, err)
+		}
 	}
 
-	if err := run(nil); !errors.Is(err, platform.ErrInvalidMode) {
-		t.Fatalf("run(nil) = %v, want ErrInvalidMode", err)
+	for _, bad := range [...][]string{
+		nil,
+		{"unknown"},
+		{"api", "--extra"},
+		{"health"},
+		{"health", "unknown"},
+		{"health", "api", "extra"},
+	} {
+		if err := run(bad); !errors.Is(err, errInvalidMode) {
+			t.Fatalf("run(%v) = %v, want errInvalidMode", bad, err)
+		}
 	}
 
-	if err := run([]string{"unknown"}); !errors.Is(err, platform.ErrInvalidMode) {
-		t.Fatalf("run(unknown) = %v, want ErrInvalidMode", err)
+	t.Setenv("HOPPER_CONFIG_FILE", "")
+
+	for _, mode := range [...][]string{{"api"}, {"worker"}, {"health", "api"}, {"health", "worker"}} {
+		if err := run(mode); err == nil {
+			t.Fatalf("run(%v) = nil, want error", mode)
+		}
+	}
+}
+
+func TestDeployEntrypointATDEPLOY01(t *testing.T) {
+	t.Parallel()
+
+	dockerfilePath := filepath.Join(testutil.ModuleRoot(t), "deploy", "go.Dockerfile")
+
+	raw, err := os.ReadFile(dockerfilePath)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	t.Setenv(platform.ConfigFileEnv, "")
-
-	if err := run([]string{"api"}); !errors.Is(err, platform.ErrConfig) {
-		t.Fatalf("run(api) without config = %v, want ErrConfig", err)
-	}
-
-	if err := run([]string{"worker"}); !errors.Is(err, platform.ErrConfig) {
-		t.Fatalf("run(worker) without config = %v, want ErrConfig", err)
+	text := string(raw)
+	for _, want := range [...]string{
+		"./cmd/hopper",
+		`ENTRYPOINT ["/hopper"]`,
+		`CMD ["api"]`,
+		"USER 65532:65532",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("deploy/go.Dockerfile missing %q (AT-DEPLOY-01)", want)
+		}
 	}
 }

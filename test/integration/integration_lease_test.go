@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,17 +26,30 @@ import (
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
+type countHTTP struct {
+	n atomic.Int32
+}
+
+type ackDelivery struct {
+	body  []byte
+	acked atomic.Bool
+}
+
+type nopAux struct{}
+
+type nopPublisher struct{}
+
 func TestLiveATLEASE03ExpiredLeaseScanRecover(t *testing.T) {
 	cfg := requireCompose(t)
 
-	collection := fmt.Sprintf("jobs_hop13_%d", time.Now().UnixNano())
+	collection := fmt.Sprintf("jobs_int_lease_%d", time.Now().UnixNano())
 	store := openLeaseStore(t, cfg, collection, time.Millisecond)
 	defer store.Close(t.Context())
 
 	jobID := randomJobID(t)
 	insertLeaseJob(t, store, jobID)
 
-	_, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "hop13-lease"})
+	_, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "int-lease"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +67,10 @@ func TestLiveATLEASE03ExpiredLeaseScanRecover(t *testing.T) {
 	}
 
 	ok, err := store.RecoverExpiredLease(t.Context(), jobID)
-	if err != nil || !ok {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ok {
 		t.Fatalf("RecoverExpiredLease() ok=%v err=%v", ok, err)
 	}
 
@@ -70,14 +87,14 @@ func TestLiveATLEASE03ExpiredLeaseScanRecover(t *testing.T) {
 func TestLiveDualScannerRecoverCAS(t *testing.T) {
 	cfg := requireCompose(t)
 
-	collection := fmt.Sprintf("jobs_hop13_%d", time.Now().UnixNano())
+	collection := fmt.Sprintf("jobs_int_dual_%d", time.Now().UnixNano())
 	store := openLeaseStore(t, cfg, collection, time.Millisecond)
 	defer store.Close(t.Context())
 
 	jobID := randomJobID(t)
 	insertLeaseJob(t, store, jobID)
 
-	_, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "hop13-dual"})
+	_, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "int-dual"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,14 +173,14 @@ func TestLiveDualScannerRecoverCAS(t *testing.T) {
 func TestLiveRecoverPendingRelayPublish(t *testing.T) {
 	cfg := requireCompose(t)
 
-	collection := fmt.Sprintf("jobs_hop13_%d", time.Now().UnixNano())
+	collection := fmt.Sprintf("jobs_int_relay_%d", time.Now().UnixNano())
 	store := openLeaseStore(t, cfg, collection, time.Millisecond)
 	defer store.Close(t.Context())
 
 	jobID := randomJobID(t)
 	insertLeaseJob(t, store, jobID)
 
-	_, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "hop13-relay"})
+	_, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "int-relay"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +194,10 @@ func TestLiveRecoverPendingRelayPublish(t *testing.T) {
 	}
 
 	ok, err := store.RecoverExpiredLease(t.Context(), jobID)
-	if err != nil || !ok {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ok {
 		t.Fatalf("recover ok=%v err=%v", ok, err)
 	}
 
@@ -201,13 +221,13 @@ func TestLiveRecoverPendingRelayPublish(t *testing.T) {
 	}
 
 	conn, ch := openAMQP(t, cfg)
-	defer conn.Close()
-	defer ch.Close()
+	defer func() { _ = conn.Close() }()
+	defer func() { _ = ch.Close() }()
 
-	pub := broker.PublisherFromChannel(ch, broker.DefaultConfirmTimeout)
+	pub := newChannelPublisher(ch)
 	relay := dispatch.NewRelay(store, pub, dispatch.Config{Limit: 8}, zap.NewNop())
 
-	err = relay.Tick(t.Context())
+	err = relay.TickPending(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +252,7 @@ func TestLiveRecoverPendingRelayPublish(t *testing.T) {
 func TestLiveATRELAY03OrphanHeal(t *testing.T) {
 	cfg := requireCompose(t)
 
-	collection := fmt.Sprintf("jobs_hop13_heal_%d", time.Now().UnixNano())
+	collection := fmt.Sprintf("jobs_int_heal_%d", time.Now().UnixNano())
 	store := openLeaseStore(t, cfg, collection, time.Millisecond)
 	defer store.Close(t.Context())
 
@@ -245,10 +265,10 @@ func TestLiveATRELAY03OrphanHeal(t *testing.T) {
 	}
 
 	conn, ch := openAMQP(t, cfg)
-	defer conn.Close()
-	defer ch.Close()
+	defer func() { _ = conn.Close() }()
+	defer func() { _ = ch.Close() }()
 
-	pub := broker.PublisherFromChannel(ch, broker.DefaultConfirmTimeout)
+	pub := newChannelPublisher(ch)
 	relay := dispatch.NewRelay(store, pub, dispatch.Config{
 		Limit:   8,
 		Healing: time.Millisecond,
@@ -262,7 +282,7 @@ func TestLiveATRELAY03OrphanHeal(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = relay.Tick(t.Context())
+	err = relay.TickHealing(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,19 +296,19 @@ func TestLiveATRELAY03OrphanHeal(t *testing.T) {
 func TestLiveATUC0801TerminalRedeliveryAck(t *testing.T) {
 	cfg := requireCompose(t)
 
-	collection := fmt.Sprintf("jobs_hop13_uc08_%d", time.Now().UnixNano())
+	collection := fmt.Sprintf("jobs_int_uc08_%d", time.Now().UnixNano())
 	store := openLeaseStore(t, cfg, collection, 5*time.Second)
 	defer store.Close(t.Context())
 
 	jobID := randomJobID(t)
 	insertLeaseJob(t, store, jobID)
 
-	claimed, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "hop13-uc08-setup"})
+	claimed, err := store.Claim(t.Context(), deliver.ClaimIn{ID: jobID, WorkerID: "int-uc08-setup"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = store.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = store.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           jobID,
 		FenceToken:   claimed.FenceToken,
 		Status:       domain.StatusDead,
@@ -305,7 +325,10 @@ func TestLiveATUC0801TerminalRedeliveryAck(t *testing.T) {
 
 	http := &countHTTP{}
 	msg := &ackDelivery{body: body}
-	proc := worker.New(store, http, nopAux{}, nil, zap.NewNop(), worker.Config{WorkerID: "hop13-uc08"})
+	proc := worker.New(store, http, nil, nopAux{}, zap.NewNop(), worker.Config{
+		WorkerID:     "int-uc08",
+		ParseEnqueue: broker.ParseEnqueue,
+	})
 
 	err = proc.Process(t.Context(), msg)
 	if err != nil {
@@ -330,19 +353,10 @@ func TestLiveATUC0801TerminalRedeliveryAck(t *testing.T) {
 	}
 }
 
-type countHTTP struct {
-	n atomic.Int32
-}
-
-func (c *countHTTP) Post(context.Context, deliver.HTTPRequest) (deliver.HTTPResult, error) {
+func (c *countHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPResult, error) {
 	c.n.Add(1)
 
 	return deliver.HTTPResult{StatusCode: 200}, nil
-}
-
-type ackDelivery struct {
-	body  []byte
-	acked atomic.Bool
 }
 
 func (d *ackDelivery) Body() []byte {
@@ -355,9 +369,15 @@ func (d *ackDelivery) Ack() error {
 	return nil
 }
 
-type nopAux struct{}
+func (d *ackDelivery) Nack(_ bool) error {
+	return nil
+}
 
-func (nopAux) Publish(context.Context, []byte) error {
+func (nopAux) PublishGhostDLQ(_ context.Context, _ string) error {
+	return nil
+}
+
+func (nopAux) PublishMalformedDLQ(_ context.Context, _ []byte) error {
 	return nil
 }
 
@@ -374,7 +394,11 @@ func openLeaseStore(t *testing.T, cfg labConfig, collection string, lease time.D
 		Lease:      lease,
 	})
 	if err != nil {
-		t.Fatal("mongo unreachable (backend is internal; run the host operator integration script in the hopper-api netns): " + redactError(err).Error())
+		t.Fatal(
+			"mongo unreachable (backend is internal; run the host operator integration script in the hopper-api netns): " + redactError(
+				err,
+			).Error(),
+		)
 	}
 
 	return store
@@ -387,7 +411,7 @@ func insertLeaseJob(t *testing.T, store *persist.Store, jobID string) {
 		Payload:     []byte(`{"n":1}`),
 		ID:          jobID,
 		Target:      "https://example.com/",
-		ProducerKey: fmt.Sprintf("hop13-%s-%d", jobID, time.Now().UnixNano()),
+		ProducerKey: fmt.Sprintf("int-%s-%d", jobID, time.Now().UnixNano()),
 		RequestHash: strings.Repeat("a", 64),
 		Type:        domain.TypeHTTPPost,
 		MaxAttempts: 3,
@@ -465,10 +489,8 @@ func waitExpiredLeases(ctx context.Context, store *persist.Store, want string) (
 			return nil, err
 		}
 
-		for _, id := range ids {
-			if id == want {
-				return ids, nil
-			}
+		if slices.Contains(ids, want) {
+			return ids, nil
 		}
 
 		select {
@@ -497,7 +519,11 @@ func openAMQP(t *testing.T, cfg labConfig) (*amqp.Connection, *amqp.Channel) {
 
 	conn, err := broker.Open(cfg.AMQPURI)
 	if err != nil {
-		t.Fatal("amqp unreachable (backend is internal; run the host operator integration script in the hopper-api netns): " + redactError(err).Error())
+		t.Fatal(
+			"amqp unreachable (backend is internal; run the host operator integration script in the hopper-api netns): " + redactError(
+				err,
+			).Error(),
+		)
 	}
 
 	ch, err := conn.Channel()
@@ -516,9 +542,11 @@ func openAMQP(t *testing.T, cfg labConfig) (*amqp.Connection, *amqp.Channel) {
 	return conn, ch
 }
 
-type nopPublisher struct{}
+func (nopPublisher) PublishJob(_ context.Context, _, _ string) error {
+	return nil
+}
 
-func (nopPublisher) PublishJob(context.Context, string, string) error {
+func (nopPublisher) PublishKnownDLQ(_ context.Context, _ string, _ int, _ string) error {
 	return nil
 }
 

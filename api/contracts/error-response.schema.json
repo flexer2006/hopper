@@ -18,7 +18,8 @@
         "payload_too_large",
         "service_unavailable",
         "rate_limited",
-        "idempotency_conflict"
+        "idempotency_conflict",
+        "internal_error"
       ]
     }
   }

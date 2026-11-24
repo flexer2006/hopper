@@ -47,7 +47,7 @@ func fixtureAddr() netip.Addr { return netip.MustParseAddr(publicIP) }
 func TestDeniedPrefixes(t *testing.T) {
 	t.Parallel()
 
-	blocked := []string{
+	blocked := [...]string{
 		"127.0.0.1",
 		"::1",
 		"10.0.0.1",
@@ -64,10 +64,17 @@ func TestDeniedPrefixes(t *testing.T) {
 		"224.0.0.1",
 		"240.0.0.1",
 		"255.255.255.255",
+		"192.88.99.1",
 		"::",
 		"::ffff:127.0.0.1",
 		"::ffff:169.254.169.254",
 		"::ffff:100.64.0.1",
+		"::7f00:1",
+		"100::1",
+		"fec0::1",
+		"2001::1",
+		"2001:10::1",
+		"2002:a9fe:a9fe::1",
 		"2001:db8::1",
 		"2001:2::1",
 		"fc00::1",
@@ -98,42 +105,40 @@ func TestDeniedPrefixes(t *testing.T) {
 	}
 }
 
-func TestPostBlocksLoopbackWithoutDial(t *testing.T) {
+func TestPostBlocksDeniedTargetsWithoutDial(t *testing.T) {
 	t.Parallel()
 
-	var dials atomic.Int32
-	c := blockedDialHarness(&dials)
-
-	_, err := c.Post(t.Context(), testReq("http://127.0.0.1/"))
-	if !errors.Is(err, egress.ErrBlocked) {
-		t.Fatalf("err = %v, want blocked", err)
+	cases := [...]struct {
+		name string
+		url  string
+	}{
+		{name: "loopback", url: "http://127.0.0.1/"},
+		{name: "metadata", url: "http://169.254.169.254/latest/meta-data"},
 	}
 
-	if dials.Load() != 0 {
-		t.Fatalf("dials = %d", dials.Load())
-	}
-}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-func TestPostBlocksMetadataWithoutDial(t *testing.T) {
-	t.Parallel()
+			var dials atomic.Int32
+			c := blockedDialHarness(&dials)
 
-	var dials atomic.Int32
-	c := blockedDialHarness(&dials)
+			_, err := c.Post(t.Context(), testReq(tc.url))
+			if !errors.Is(err, egress.ErrBlocked) {
+				t.Fatalf("err = %v, want blocked", err)
+			}
 
-	_, err := c.Post(t.Context(), testReq("http://169.254.169.254/latest/meta-data"))
-	if !errors.Is(err, egress.ErrBlocked) {
-		t.Fatalf("err = %v, want blocked", err)
-	}
-
-	if dials.Load() != 0 {
-		t.Fatalf("dials = %d", dials.Load())
+			if dials.Load() != 0 {
+				t.Fatalf("dials = %d", dials.Load())
+			}
+		})
 	}
 }
 
 func TestPostBlocksMappedLoopback(t *testing.T) {
 	t.Parallel()
 
-	_, err := egress.New().Post(t.Context(), testReq("http://[::ffff:127.0.0.1]/"))
+	_, err := egress.NewWithLimits(0, 0).Post(t.Context(), testReq("http://[::ffff:127.0.0.1]/"))
 	if !errors.Is(err, egress.ErrBlocked) {
 		t.Fatalf("err = %v", err)
 	}
@@ -142,8 +147,8 @@ func TestPostBlocksMappedLoopback(t *testing.T) {
 func TestPostBlocksCGNATAndBenchmark(t *testing.T) {
 	t.Parallel()
 
-	c := egress.New()
-	for _, raw := range []string{"http://100.64.0.1/", "http://198.18.1.1/"} {
+	c := egress.NewWithLimits(0, 0)
+	for _, raw := range [...]string{"http://100.64.0.1/", "http://198.18.1.1/"} {
 		_, err := c.Post(t.Context(), testReq(raw))
 		if !errors.Is(err, egress.ErrBlocked) {
 			t.Fatalf("%s err = %v", raw, err)
@@ -154,7 +159,7 @@ func TestPostBlocksCGNATAndBenchmark(t *testing.T) {
 func TestPostRejectsUserinfoAndScheme(t *testing.T) {
 	t.Parallel()
 
-	c := egress.New()
+	c := egress.NewWithLimits(0, 0)
 	_, err := c.Post(t.Context(), testReq("https://user@example.com/"))
 	if !errors.Is(err, domain.ErrInvalidTarget) {
 		t.Fatalf("userinfo err = %v", err)
@@ -169,7 +174,7 @@ func TestPostRejectsUserinfoAndScheme(t *testing.T) {
 func TestPostInvalidRequest(t *testing.T) {
 	t.Parallel()
 
-	c := egress.New()
+	c := egress.NewWithLimits(0, 0)
 	_, err := c.Post(t.Context(), deliver.HTTPRequest{Target: "https://example.com/", Attempt: 1})
 	if !errors.Is(err, egress.ErrInvalidRequest) {
 		t.Fatalf("err = %v", err)
@@ -186,12 +191,20 @@ func TestPostInvalidRequest(t *testing.T) {
 	}
 }
 
-func TestPostInvalidPort(t *testing.T) {
+func TestPostInvalidPortAndZone(t *testing.T) {
 	t.Parallel()
 
-	_, err := egress.New().Post(t.Context(), testReq("http://8.8.8.8:70000/"))
-	if !errors.Is(err, egress.ErrInvalidRequest) {
-		t.Fatalf("err = %v", err)
+	c := egress.NewWithLimits(0, 0)
+	for _, target := range [...]string{
+		"http://8.8.8.8:70000/",
+		"http://8.8.8.8:0/",
+		"http://8.8.8.8:/",
+		"http://[fe80::1%25eth0]/",
+	} {
+		_, err := c.Post(t.Context(), testReq(target))
+		if !errors.Is(err, domain.ErrInvalidTarget) {
+			t.Fatalf("%s err = %v, want ErrInvalidTarget", target, err)
+		}
 	}
 }
 
@@ -199,7 +212,7 @@ func TestPostMixedDNSRejected(t *testing.T) {
 	t.Parallel()
 
 	var dials atomic.Int32
-	c := egress.NewHarness(func(context.Context, string) ([]netip.Addr, error) {
+	c := egress.NewHarness(func(_ context.Context, _ string) ([]netip.Addr, error) {
 		return []netip.Addr{fixtureAddr(), netip.MustParseAddr("127.0.0.1")}, nil
 	}, countingDial(&dials), nil)
 
@@ -216,7 +229,7 @@ func TestPostMixedDNSRejected(t *testing.T) {
 func TestPostEmptyDNSRejected(t *testing.T) {
 	t.Parallel()
 
-	c := egress.NewHarness(func(context.Context, string) ([]netip.Addr, error) {
+	c := egress.NewHarness(func(_ context.Context, _ string) ([]netip.Addr, error) {
 		return nil, nil
 	}, nil, nil)
 
@@ -230,7 +243,7 @@ func TestPostLookupError(t *testing.T) {
 	t.Parallel()
 
 	want := errors.New("nxdomain")
-	c := egress.NewHarness(func(context.Context, string) ([]netip.Addr, error) {
+	c := egress.NewHarness(func(_ context.Context, _ string) ([]netip.Addr, error) {
 		return nil, want
 	}, nil, nil)
 
@@ -243,7 +256,7 @@ func TestPostLookupError(t *testing.T) {
 func TestPostLookupDNSErrorOmitsName(t *testing.T) {
 	t.Parallel()
 
-	c := egress.NewHarness(func(context.Context, string) ([]netip.Addr, error) {
+	c := egress.NewHarness(func(_ context.Context, _ string) ([]netip.Addr, error) {
 		return nil, &net.DNSError{
 			Err:        "no such host",
 			Name:       fixtureHost,
@@ -292,9 +305,9 @@ func TestPostDialError(t *testing.T) {
 	t.Parallel()
 
 	want := errors.New("dial refused")
-	c := egress.NewHarness(func(context.Context, string) ([]netip.Addr, error) {
+	c := egress.NewHarness(func(_ context.Context, _ string) ([]netip.Addr, error) {
 		return []netip.Addr{fixtureAddr()}, nil
-	}, func(context.Context, string, string) (net.Conn, error) {
+	}, func(_ context.Context, _, _ string) (net.Conn, error) {
 		return nil, want
 	}, nil)
 
@@ -342,7 +355,7 @@ func TestPostSuccessPinsAndHeaders(t *testing.T) {
 
 	ip := fixtureAddr()
 	c := egress.NewHarness(
-		func(context.Context, string) ([]netip.Addr, error) {
+		func(_ context.Context, _ string) ([]netip.Addr, error) {
 			return []netip.Addr{ip}, nil
 		},
 		pinDialTo(t, srv, ip, "80", &dials),
@@ -393,7 +406,7 @@ func TestPostPublicIPLiteralSkipsLookup(t *testing.T) {
 	var lookups atomic.Int32
 	ip := fixtureAddr()
 	c := egress.NewHarness(
-		func(context.Context, string) ([]netip.Addr, error) {
+		func(_ context.Context, _ string) ([]netip.Addr, error) {
 			lookups.Add(1)
 
 			return nil, errors.New("lookup")
@@ -450,14 +463,63 @@ func TestPostZeroRedirects(t *testing.T) {
 	}
 }
 
-func TestPostBodyLimit(t *testing.T) {
+func TestPostBodyLimitPreservesStatus(t *testing.T) {
+	t.Parallel()
+
+	for _, statusCode := range [...]int{http.StatusOK, http.StatusNotFound} {
+		t.Run(http.StatusText(statusCode), func(t *testing.T) {
+			t.Parallel()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(statusCode)
+
+				if _, err := w.Write([]byte(strings.Repeat("a", 1<<20+1))); err != nil {
+					t.Errorf("write: %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			var dials atomic.Int32
+			c := pinClient(t, srv, fixtureAddr(), &dials)
+
+			res, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+
+			if !errors.Is(res.BodyErr, egress.ErrBodyLimit) || res.StatusCode != statusCode || !res.Truncated {
+				t.Fatalf("res = %+v, want StatusCode=%d Truncated=true BodyErr=ErrBodyLimit", res, statusCode)
+			}
+		})
+	}
+}
+
+func TestPostMidBodyReadErrorPreservesStatus(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-
-		if _, err := w.Write([]byte(strings.Repeat("a", 1<<20+1))); err != nil {
+		w.Header().Set("Content-Length", "1024")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if _, err := w.Write([]byte("partial")); err != nil {
 			t.Errorf("write: %v", err)
+		}
+
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Errorf("close: %v", closeErr)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -465,9 +527,15 @@ func TestPostBodyLimit(t *testing.T) {
 	var dials atomic.Int32
 	c := pinClient(t, srv, fixtureAddr(), &dials)
 
-	_, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
-	if !errors.Is(err, egress.ErrBodyLimit) {
+	res, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
+	if err != nil {
 		t.Fatalf("err = %v", err)
+	}
+	if res.BodyErr == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if res.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("res = %+v, want StatusCode=503 and non-nil BodyErr", res)
 	}
 }
 
@@ -487,9 +555,13 @@ func TestPostBodyLimitOnRedirect(t *testing.T) {
 	var dials atomic.Int32
 	c := pinClient(t, srv, fixtureAddr(), &dials)
 
-	_, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
-	if !errors.Is(err, egress.ErrBodyLimit) {
+	res, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
+	if err != nil {
 		t.Fatalf("err = %v", err)
+	}
+
+	if !errors.Is(res.BodyErr, egress.ErrBodyLimit) || res.StatusCode != http.StatusFound || !res.Truncated {
+		t.Fatalf("res = %+v, want StatusCode=302 Truncated=true BodyErr=ErrBodyLimit", res)
 	}
 
 	if dials.Load() != 1 {
@@ -540,7 +612,7 @@ func TestPostTLSSNI(t *testing.T) {
 	ip := fixtureAddr()
 	var dials atomic.Int32
 	c := egress.NewHarness(
-		func(context.Context, string) ([]netip.Addr, error) {
+		func(_ context.Context, _ string) ([]netip.Addr, error) {
 			return []netip.Addr{ip}, nil
 		},
 		pinDialTo(t, srv, ip, "443", &dials),
@@ -613,7 +685,7 @@ func TestPostDefaultLookupLocalhostBlocked(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	t.Cleanup(cancel)
 
-	_, err := egress.New().Post(ctx, testReq("http://localhost/"))
+	_, err := egress.NewWithLimits(0, 0).Post(ctx, testReq("http://localhost/"))
 	if err == nil {
 		t.Fatal("localhost allowed")
 	}
@@ -625,17 +697,17 @@ func TestPostDefaultLookupLocalhostBlocked(t *testing.T) {
 	t.Logf("localhost lookup err (default resolver exercised): %v", err)
 }
 
-func TestNewIsHTTP(t *testing.T) {
+func TestNewWithLimitsIsHTTP(t *testing.T) {
 	t.Parallel()
 
-	var _ deliver.HTTP = egress.New()
+	var _ deliver.HTTP = egress.NewWithLimits(0, 0)
 }
 
 func pinClient(t *testing.T, srv *httptest.Server, ip netip.Addr, dials *atomic.Int32) *egress.Client {
 	t.Helper()
 
 	return egress.NewHarness(
-		func(context.Context, string) ([]netip.Addr, error) {
+		func(_ context.Context, _ string) ([]netip.Addr, error) {
 			return []netip.Addr{ip}, nil
 		},
 		pinDialTo(t, srv, ip, "80", dials),
@@ -671,7 +743,7 @@ func blockedDialHarness(dials *atomic.Int32) *egress.Client {
 }
 
 func countingDial(dials *atomic.Int32) func(context.Context, string, string) (net.Conn, error) {
-	return func(context.Context, string, string) (net.Conn, error) {
+	return func(_ context.Context, _, _ string) (net.Conn, error) {
 		dials.Add(1)
 
 		return nil, errors.New("dialed")

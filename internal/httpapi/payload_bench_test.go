@@ -19,7 +19,7 @@ func BenchmarkBoundPayload512(b *testing.B) {
 }
 
 func BenchmarkRequestHash(b *testing.B) {
-	raw := []byte(`{"type":"http_post","target":"https://example.invalid/hop16","payload":{"pad":"` +
+	raw := []byte(`{"type":"http_post","target":"https://example.invalid/webhook","payload":{"pad":"` +
 		strings.Repeat("a", 400) + `"}}`)
 	b.ReportAllocs()
 	for b.Loop() {
@@ -30,7 +30,7 @@ func BenchmarkRequestHash(b *testing.B) {
 }
 
 func BenchmarkJSONTooDeep(b *testing.B) {
-	raw := []byte(`{"type":"http_post","target":"https://example.invalid/hop16","payload":{"pad":"` +
+	raw := []byte(`{"type":"http_post","target":"https://example.invalid/webhook","payload":{"pad":"` +
 		strings.Repeat("a", 400) + `"}}`)
 	b.ReportAllocs()
 	for b.Loop() {

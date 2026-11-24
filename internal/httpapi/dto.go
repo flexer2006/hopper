@@ -11,7 +11,7 @@ type createRequest struct {
 	Payload     json.RawMessage `json:"payload"`
 	Type        string          `json:"type"`
 	Target      string          `json:"target"`
-	MaxAttempts int             `json:"max_attempts"`
+	MaxAttempts *int            `json:"max_attempts"`
 }
 
 type idBody struct {
@@ -76,7 +76,7 @@ type healthBody struct {
 	Checks map[string]string `json:"checks"`
 }
 
-func publicJob(job query.Job) jobDTO { //nolint:gocritic // hugeParam: query.Job public view
+func publicJob(job query.Job) jobDTO {
 	attempts := make([]attemptDTO, 0, len(job.Attempts))
 
 	for _, attempt := range job.Attempts {
@@ -116,7 +116,7 @@ func publicJob(job query.Job) jobDTO { //nolint:gocritic // hugeParam: query.Job
 	return out
 }
 
-func publicSummary(job query.Job) jobSummaryDTO { //nolint:gocritic // hugeParam: query.Job summary view
+func publicSummary(job query.Job) jobSummaryDTO {
 	return jobSummaryDTO{
 		UpdatedAt:    job.UpdatedAt,
 		ID:           job.ID,

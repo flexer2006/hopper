@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"time"
 
-	amqp "github.com/rabbitmq/amqp091-go"
 	"go.uber.org/fx"
+	"go.uber.org/zap"
 
 	"github.com/flexer2006/hopper/internal/broker"
 	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/fxx/fboot"
+	"github.com/flexer2006/hopper/internal/fxx"
 	"github.com/flexer2006/hopper/internal/httpapi"
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/platform"
@@ -22,205 +26,133 @@ import (
 
 type (
 	mongoChecker struct{ store *persist.Store }
-	amqpChecker  struct{ resources *brokerResources }
+	amqpChecker  struct{ session *broker.Session }
 )
 
-type brokerResources struct {
-	mu    sync.RWMutex
-	conn  *amqp.Connection
-	pubCh *amqp.Channel
-	pub   *broker.Publisher
-}
+const healthProbeTimeout = 5 * time.Second
 
-func Production() fx.Option { //nolint:ireturn // Fx composition contract.
+var errHealthStatus = errors.New("api health check failed")
+
+func Production() fx.Option {
 	return fx.Options(
-		fx.Invoke(fboot.RequireInfrastructure),
-		fx.Provide(openStore),
+		fx.Decorate(fxx.ValidateInfrastructure),
+		fx.Provide(fxx.OpenStore),
 		fx.Provide(openBroker),
 		bindPorts(),
 	)
 }
 
-func bindPorts() fx.Option { //nolint:ireturn // Fx composition contract.
-	return fx.Options(
-		fx.Provide(func(s *persist.Store) dispatch.Jobs { return s }),
-		fx.Provide(func(s *persist.Store) enqueue.Store { return s }),
-		fx.Provide(func(s *persist.Store) query.Store { return s }),
-		fx.Provide(func(s *persist.Store) replay.Store { return s }),
-		fx.Provide(func(r *brokerResources) dispatch.Publisher { return r.pub }),
-		fx.Provide(fx.Annotate(mongoHealth, fx.ResultTags(`group:"health"`))),
-		fx.Provide(fx.Annotate(amqpHealth, fx.ResultTags(`group:"health"`))),
-	)
-}
-
-func mongoOptions(cfg *platform.Config) persist.Options {
-	if cfg == nil {
-		return persist.Options{
-			URI:        "",
-			Database:   "",
-			Collection: "",
-			Lease:      platform.DefaultClaimLease,
-		}
-	}
-
-	lease := platform.DefaultClaimLease
-	if cfg.ClaimLease > 0 {
-		lease = cfg.ClaimLease
-	}
-
-	return persist.Options{
-		URI:        cfg.MongoURI,
-		Database:   cfg.MongoDatabase,
-		Collection: cfg.MongoJobsCollection,
-		Lease:      lease,
-	}
-}
-
-func openStore(lc fx.Lifecycle, cfg *platform.Config) *persist.Store {
-	store := new(persist.Store)
-	hooks := store.BindOpenClose(mongoOptions(cfg), persist.DefaultCloseTimeout)
-	lc.Append(fx.Hook{OnStart: hooks.Start, OnStop: hooks.Stop})
-
-	return store
-}
-
-func openBroker(lc fx.Lifecycle, cfg *platform.Config) *brokerResources {
-	resources := newBrokerResources()
-
-	if cfg != nil {
-		cfg.FillRuntimeDefaults()
-
-		if cfg.PublishConfirmTimeout > 0 {
-			resources.pub = broker.LazyPublisher(resources.channel, cfg.PublishConfirmTimeout)
-		}
-	}
-
-	lc.Append(fx.Hook{
-		OnStart: func(context.Context) error {
-			if cfg == nil {
-				return fmt.Errorf("%w: missing config", platform.ErrConfig)
-			}
-
-			conn, err := broker.Open(cfg.AMQPURI)
-			if err != nil {
-				return fmt.Errorf("amqp open: %w", err)
-			}
-
-			pubCh, err := openPublisherChannel(conn)
-			if err != nil {
-				return errors.Join(err, conn.Close())
-			}
-
-			resources.set(conn, pubCh)
-
-			return nil
-		},
-		OnStop: func(context.Context) error {
-			conn, pubCh := resources.release()
-
-			return closeBroker(conn, pubCh)
-		},
-	})
-
-	return resources
-}
-
-func newBrokerResources() *brokerResources {
-	resources := new(brokerResources)
-	resources.pub = broker.LazyPublisher(resources.channel, platform.DefaultPublishConfirmTimeout)
-
-	return resources
-}
-
-func openPublisherChannel(conn *amqp.Connection) (*amqp.Channel, error) {
-	pubCh, err := conn.Channel()
+func CheckHealth(ctx context.Context) error {
+	cfg, err := platform.Load()
 	if err != nil {
-		return nil, fmt.Errorf("amqp publisher channel: %w", err)
+		return fmt.Errorf("load config: %w", err)
 	}
 
-	err = broker.PreparePublisher(pubCh)
+	return CheckHealthAddr(ctx, cfg.HTTPAddr)
+}
+
+func CheckHealthAddr(ctx context.Context, addr string) error {
+	targetURL, err := healthURLFromAddr(addr)
 	if err != nil {
-		return nil, errors.Join(fmt.Errorf("amqp prepare: %w", err), pubCh.Close())
+		return err
 	}
 
-	return pubCh, nil
-}
+	probeCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
 
-func closeBroker(conn *amqp.Connection, pubCh *amqp.Channel) error {
-	var errs []error
-
-	if pubCh != nil {
-		errs = append(errs, pubCh.Close())
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, http.NoBody)
+	if err != nil {
+		return fmt.Errorf("health request: %w", err)
 	}
 
-	if conn != nil {
-		errs = append(errs, conn.Close())
+	client := &http.Client{Timeout: healthProbeTimeout}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("health probe: %w", err)
 	}
 
-	return errors.Join(errs...)
-}
+	_, copyErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
 
-func (r *brokerResources) set(conn *amqp.Connection, pubCh *amqp.Channel) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	r.conn = conn
-	r.pubCh = pubCh
-}
-
-func (r *brokerResources) release() (*amqp.Connection, *amqp.Channel) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	conn, pubCh := r.conn, r.pubCh
-	r.conn = nil
-	r.pubCh = nil
-
-	return conn, pubCh
-}
-
-func (r *brokerResources) channel() *amqp.Channel {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	return r.pubCh
-}
-
-func (r *brokerResources) alive() bool {
-	if r == nil {
-		return false
+	bodyErr := errors.Join(copyErr, closeErr)
+	if bodyErr != nil {
+		return fmt.Errorf("read health response: %w", bodyErr)
 	}
 
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	return r.conn != nil && !r.conn.IsClosed() && r.pubCh != nil && !r.pubCh.IsClosed()
-}
-
-func (c *mongoChecker) Name() string { return "mongo" }
-
-func (c *mongoChecker) Check(ctx context.Context) error {
-	if c == nil || c.store == nil {
-		return persist.ErrNotOpen
-	}
-
-	return c.store.Ping(ctx)
-}
-
-func (c *amqpChecker) Name() string { return "amqp" }
-
-func (c *amqpChecker) Check(context.Context) error {
-	if c == nil || !c.resources.alive() {
-		return broker.ErrUnavailable
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: status %d", errHealthStatus, resp.StatusCode)
 	}
 
 	return nil
 }
 
-func mongoHealth(s *persist.Store) httpapi.Checker { //nolint:ireturn // health group contract.
+func bindPorts() fx.Option {
+	return fx.Options(
+		fx.Provide(func(s *persist.Store) dispatch.Jobs { return s }),
+		fx.Provide(func(s *persist.Store) enqueue.Store { return s }),
+		fx.Provide(func(s *persist.Store) query.Store { return s }),
+		fx.Provide(func(s *persist.Store) replay.Store { return s }),
+		fx.Provide(func(s *broker.Session) dispatch.Publisher { return s.Publisher() }),
+		fx.Provide(fx.Annotate(mongoHealth, fx.ResultTags(`group:"health"`))),
+		fx.Provide(fx.Annotate(amqpHealth, fx.ResultTags(`group:"health"`))),
+	)
+}
+
+func openBroker(lc fx.Lifecycle, cfg *platform.Config, log *zap.Logger) *broker.Session {
+	return fxx.OpenBrokerSession(lc, cfg, log, fxx.BrokerOptions{})
+}
+
+func healthURLFromAddr(addr string) (string, error) {
+	if addr == "" {
+		addr = platform.DefaultHTTPAddr
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("parse http_addr %q: %w", addr, err)
+	}
+
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+
+	probeURL := url.URL{
+		Scheme: "http",
+		Host:   net.JoinHostPort(host, port),
+		Path:   "/healthz",
+	}
+
+	return probeURL.String(), nil
+}
+
+func (c *mongoChecker) Name() string { return "mongo" }
+
+func (c *mongoChecker) Check(ctx context.Context) error {
+	if c == nil {
+		return persist.ErrNotOpen
+	}
+
+	return fxx.CheckMongo(ctx, c.store)
+}
+
+func (c *amqpChecker) Name() string { return "amqp" }
+
+func (c *amqpChecker) Check(_ context.Context) error {
+	if c == nil {
+		return broker.ErrUnavailable
+	}
+
+	return fxx.CheckAMQP(c.session)
+}
+
+func mongoHealth(s *persist.Store) httpapi.Checker {
 	return &mongoChecker{store: s}
 }
 
-func amqpHealth(r *brokerResources) httpapi.Checker { //nolint:ireturn // health group contract.
-	return &amqpChecker{resources: r}
+func amqpHealth(s *broker.Session) httpapi.Checker {
+	return &amqpChecker{session: s}
 }

@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/flexer2006/hopper/internal/httpapi"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 func TestLimiterEvictsAtCap(t *testing.T) {
 	t.Parallel()
 
-	clk := &frozenClock{ts: time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)}
-	if httpapi.LimiterCapAllows(clk.now) != 2 {
+	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	if httpapi.LimiterCapAllows(clk.Now) != 2 {
 		t.Fatal("cap did not stay bounded")
 	}
 }
@@ -21,10 +22,20 @@ func TestLimiterEvictsAtCap(t *testing.T) {
 func TestLimiterIdleTTL(t *testing.T) {
 	t.Parallel()
 
-	clk := &frozenClock{ts: time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)}
-	n := httpapi.LimiterIdleEvicts(clk.now, clk.add)
+	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	n := httpapi.LimiterIdleEvicts(clk.Now, clk.Add)
 	if n != 1 {
 		t.Fatalf("idle evict size = %d", n)
+	}
+}
+
+func TestLimiterLRUEvictionOrder(t *testing.T) {
+	t.Parallel()
+
+	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	got := httpapi.LimiterLRUEvicts(clk.Now)
+	if !got.HasA || got.HasB || !got.HasC {
+		t.Fatalf("LRU eviction order wrong: %+v, want A=true B=false C=true", got)
 	}
 }
 
@@ -70,12 +81,20 @@ func TestXFFHopFromRight(t *testing.T) {
 	}
 
 	got = httpapi.XFFHop("2001:DB8:0:0::1", 1)
-	if got != "2001:db8::1" {
-		t.Fatalf("ipv6 canonical hop got %q, want 2001:db8::1", got)
+	if got != "2001:db8::/64" {
+		t.Fatalf("ipv6 canonical hop got %q, want 2001:db8::/64", got)
 	}
 
 	if httpapi.XFFHop("2001:0db8::0001", 1) != got {
-		t.Fatal("ipv6 variants did not canonicalize to identical key")
+		t.Fatal("ipv6 variants did not canonicalize to identical /64 key")
+	}
+
+	if httpapi.XFFHop("2001:db8:0:0:ffff::99", 1) != got {
+		t.Fatal("same /64 ipv6 host did not share /64 key")
+	}
+
+	if httpapi.XFFHop("2001:db8:0:1::1", 1) == got {
+		t.Fatal("different /64 ipv6 prefix collided")
 	}
 
 	if httpapi.XFFHop("::ffff:198.51.100.7", 1) != "198.51.100.7" {
@@ -92,6 +111,49 @@ func TestXFFHopFromRight(t *testing.T) {
 
 	if httpapi.XFFHop("", 1) != "" {
 		t.Fatal("empty header")
+	}
+}
+
+func TestClientIPNormalization(t *testing.T) {
+	t.Parallel()
+
+	cases := [...]struct {
+		name       string
+		remoteAddr string
+		xff        string
+
+		want string
+		hops int
+	}{
+		{name: "ipv4 host port", remoteAddr: "198.51.100.7:1234", want: "198.51.100.7"},
+		{name: "ipv4-mapped ipv6 unmapped", remoteAddr: "[::ffff:198.51.100.7]:5555", want: "198.51.100.7"},
+		{name: "ipv6 normalized to /64", remoteAddr: "[2001:db8:0:0:1234::5678]:443", want: "2001:db8::/64"},
+		{name: "ipv6 sibling in same /64", remoteAddr: "[2001:db8:0:0:abcd::1]:444", want: "2001:db8::/64"},
+		{name: "ipv6 zoned remote addr stripped", remoteAddr: "[fe80::1%eth0]:443", want: "fe80::/64"},
+		{
+			name:       "xff ipv6 /64",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "2001:db8:0:2::99",
+			hops:       1,
+			want:       "2001:db8:0:2::/64",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/jobs", http.NoBody)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+
+			got := httpapi.ClientIPForTest(req, tc.hops)
+			if got != tc.want {
+				t.Fatalf("clientIP = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -134,7 +196,7 @@ func TestRecoverer(t *testing.T) {
 
 	res := rec.Result()
 	got := decodeErr(t, res)
-	if res.StatusCode != http.StatusInternalServerError || got.Code != "service_unavailable" {
+	if res.StatusCode != http.StatusInternalServerError || got.Code != "internal_error" {
 		t.Fatalf("panic status=%d body=%+v", res.StatusCode, got)
 	}
 }

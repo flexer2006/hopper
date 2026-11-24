@@ -5,14 +5,14 @@ import (
 	"time"
 
 	"github.com/flexer2006/hopper/internal/deliver"
-	"github.com/flexer2006/hopper/internal/persist"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
-func seededClock(t *testing.T) (*persist.Store, *frozenClock) {
+func seededClock(t *testing.T) (*persistmem.Store, *frozenClock) {
 	t.Helper()
 
 	clk := newClock()
-	st := persist.NewMemory(clk.now, 30*time.Second)
+	st := persistmem.New(clk.now, 30*time.Second)
 	err := st.Insert(t.Context(), testRecord())
 	if err != nil {
 		t.Fatal(err)
@@ -21,7 +21,7 @@ func seededClock(t *testing.T) (*persist.Store, *frozenClock) {
 	return st, clk
 }
 
-func seededStore(t *testing.T) *persist.Store {
+func seededStore(t *testing.T) *persistmem.Store {
 	t.Helper()
 
 	st, _ := seededClock(t)
@@ -29,7 +29,7 @@ func seededStore(t *testing.T) *persist.Store {
 	return st
 }
 
-func claimedJob(t *testing.T) (*persist.Store, *frozenClock, deliver.ClaimOut) {
+func claimedJob(t *testing.T) (*persistmem.Store, *frozenClock, deliver.ClaimOut) {
 	t.Helper()
 
 	st, clk := seededClock(t)

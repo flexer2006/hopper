@@ -16,17 +16,18 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.uber.org/goleak"
 	"gopkg.in/yaml.v2"
 
+	"github.com/flexer2006/hopper/internal/broker"
+	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/testutil"
 )
 
-const (
-	healthzPath  = "/healthz"
-	deployConfig = "deploy/hopper.yaml"
-)
-
-var redactSecrets = regexp.MustCompile(`(?i)(Bearer\s+\S+|mongodb(?:\+srv)?://[^@\s]+@|amqp://[^@\s]+@|api_token:\s*\S+)`)
+type apiResponse struct {
+	raw    []byte
+	status int
+}
 
 type labConfig struct {
 	APIToken   string
@@ -34,6 +35,27 @@ type labConfig struct {
 	MongoDB    string
 	AMQPURI    string
 	Collection string
+}
+
+type channelPublisher struct {
+	ch *amqp.Channel
+}
+
+const (
+	healthzPath  = "/healthz"
+	deployConfig = "deploy/hopper.yaml"
+	maxHeldGet   = 256
+)
+
+var (
+	redactSecrets = regexp.MustCompile(
+		`(?i)(Bearer\s+\S+|mongodb(?:\+srv)?://[^@\s]+@|amqp://[^@\s]+@|api_token:\s*\S+)`,
+	)
+	defaultJobJSON = []byte(`{"type":"http_post","target":"https://example.com/","payload":{"n":1},"max_attempts":1}`)
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
 }
 
 func loadLabConfig(t *testing.T) labConfig {
@@ -101,7 +123,7 @@ func pollHealthz(ctx context.Context) bool {
 	defer ticker.Stop()
 
 	for {
-		if healthzUp(client) {
+		if healthzUp(ctx, client) {
 			return true
 		}
 
@@ -113,8 +135,8 @@ func pollHealthz(ctx context.Context) bool {
 	}
 }
 
-func healthzUp(client *http.Client) bool {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, apiBase()+healthzPath, nil)
+func healthzUp(ctx context.Context, client *http.Client) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiBase()+healthzPath, http.NoBody)
 	if err != nil {
 		return false
 	}
@@ -124,10 +146,10 @@ func healthzUp(client *http.Client) bool {
 		return false
 	}
 
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		io.Copy(io.Discard, resp.Body)
+		_, _ = io.Copy(io.Discard, resp.Body)
 
 		return false
 	}
@@ -155,15 +177,15 @@ func apiRequest(
 	ctx context.Context,
 	method, path, token, idemKey string,
 	body []byte,
-) (*http.Response, []byte, error) {
-	var reader io.Reader
+) (apiResponse, error) {
+	var reader io.Reader = http.NoBody
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, apiBase()+path, reader)
 	if err != nil {
-		return nil, nil, err
+		return apiResponse{}, err
 	}
 
 	req.Header.Set("Accept", "application/json")
@@ -183,16 +205,17 @@ func apiRequest(
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return apiResponse{}, err
 	}
 
 	raw, readErr := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	_ = resp.Body.Close()
+	out := apiResponse{raw: raw, status: resp.StatusCode}
 	if readErr != nil {
-		return resp, nil, readErr
+		return out, readErr
 	}
 
-	return resp, raw, nil
+	return out, nil
 }
 
 func safeLogf(t *testing.T, format string, args ...any) {
@@ -201,8 +224,6 @@ func safeLogf(t *testing.T, format string, args ...any) {
 	msg := redactSecrets.ReplaceAllString(fmt.Sprintf(format, args...), "[redacted]")
 	t.Log(msg)
 }
-
-const maxHeldGet = 256
 
 func drainQueueOnce(ch *amqp.Channel, queue string, match func(amqp.Delivery) bool, held *[]uint64) (bool, error) {
 	for {
@@ -258,21 +279,19 @@ func drainGetMatch(ctx context.Context, ch *amqp.Channel, queue string, match fu
 	}
 }
 
-var defaultJobJSON = []byte(`{"type":"http_post","target":"https://example.com/","payload":{"n":1},"max_attempts":1}`)
-
-func postJobs(t *testing.T, token, idem string, body []byte) (int, []byte) {
+func postJobs(t *testing.T, token, idem string, body []byte) apiResponse {
 	t.Helper()
 
 	if body == nil {
 		body = defaultJobJSON
 	}
 
-	resp, raw, err := apiRequest(t.Context(), http.MethodPost, "/v1/jobs", token, idem, body)
+	res, err := apiRequest(t.Context(), http.MethodPost, "/v1/jobs", token, idem, body)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	return resp.StatusCode, raw
+	return res
 }
 
 func decodeJobID(t *testing.T, raw []byte) string {
@@ -296,16 +315,63 @@ func decodeJobID(t *testing.T, raw []byte) string {
 func postAcceptedJob(t *testing.T, cfg labConfig, idem string) string {
 	t.Helper()
 
-	status, raw := postJobs(t, cfg.APIToken, idem, nil)
-	if status != http.StatusAccepted {
-		safeLogf(t, "POST status=%d body=%s", status, string(raw))
-		t.Fatalf("POST status = %d, want 202", status)
+	res := postJobs(t, cfg.APIToken, idem, nil)
+	if res.status != http.StatusAccepted {
+		safeLogf(t, "POST status=%d body=%s", res.status, string(res.raw))
+		t.Fatalf("POST status = %d, want 202", res.status)
 	}
 
-	id := decodeJobID(t, raw)
+	id := decodeJobID(t, res.raw)
 	if len(id) != 24 {
 		t.Fatalf("created id = %v", id)
 	}
 
 	return id
+}
+
+func newChannelPublisher(ch *amqp.Channel) *channelPublisher {
+	return &channelPublisher{ch: ch}
+}
+
+func (p *channelPublisher) Publish(ctx context.Context, queue string, body []byte) error {
+	waitCtx, cancel := context.WithTimeout(ctx, broker.DefaultConfirmTimeout)
+	defer cancel()
+
+	waiter, err := broker.PublishConfirmed(waitCtx, p.ch, queue, queue, amqp.Publishing{
+		DeliveryMode: amqp.Persistent,
+		ContentType:  "application/json",
+		Body:         body,
+	})
+	if err != nil {
+		return err
+	}
+
+	acked, err := waiter.WaitContext(waitCtx)
+	if err != nil {
+		return err
+	}
+
+	if !acked {
+		return broker.ErrNack
+	}
+
+	return nil
+}
+
+func (p *channelPublisher) PublishJob(ctx context.Context, queue, jobID string) error {
+	body, err := broker.MarshalEnqueue(jobID)
+	if err != nil {
+		return err
+	}
+
+	return p.Publish(ctx, queue, body)
+}
+
+func (p *channelPublisher) PublishKnownDLQ(ctx context.Context, jobID string, cycle int, reason string) error {
+	body, err := broker.MarshalKnownDLQ(jobID, cycle, reason)
+	if err != nil {
+		return err
+	}
+
+	return p.Publish(ctx, domain.QueueDLQ, body)
 }

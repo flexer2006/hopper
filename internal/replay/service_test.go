@@ -12,20 +12,20 @@ import (
 	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/replay"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
 type stubPub struct{ err error }
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
-func (s stubPub) Publish(context.Context, dispatch.Intent) error { return s.err }
+func (s stubPub) Publish(_ context.Context, _ dispatch.Intent) error { return s.err }
 
 func TestReplayDeadConfirm(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	svc := replay.NewService(st, stubPub{})
@@ -53,7 +53,7 @@ func TestReplayDeadConfirm(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           "aaaaaaaaaaaaaaaaaaaaaaaa",
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -65,7 +65,10 @@ func TestReplayDeadConfirm(t *testing.T) {
 	}
 
 	got, err := svc.Replay(t.Context(), replay.Request{ID: "aaaaaaaaaaaaaaaaaaaaaaaa", By: "ops"})
-	if err != nil || !got.Accepted || got.Status != domain.StatusQueued {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !got.Accepted || got.Status != domain.StatusQueued {
 		t.Fatalf("replay = %+v %v", got, err)
 	}
 }
@@ -73,7 +76,7 @@ func TestReplayDeadConfirm(t *testing.T) {
 func TestReplayCap(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	svc := replay.NewService(st, stubPub{})
@@ -98,7 +101,7 @@ func TestReplayCap(t *testing.T) {
 			t.Fatal(claimErr)
 		}
 
-		deadErr := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+		_, deadErr := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 			ID:           id,
 			FenceToken:   out.FenceToken,
 			Status:       domain.StatusDead,
@@ -120,7 +123,7 @@ func TestReplayCap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           id,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -140,7 +143,7 @@ func TestReplayCap(t *testing.T) {
 func TestReplayConfirmFailAndInvalid(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	svc := replay.NewService(st, stubPub{err: errors.New("nack")})
@@ -168,7 +171,7 @@ func TestReplayConfirmFailAndInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           "aaaaaaaaaaaaaaaaaaaaaaaa",
 		FenceToken:   claimed.FenceToken,
 		Status:       domain.StatusDead,
@@ -180,7 +183,10 @@ func TestReplayConfirmFailAndInvalid(t *testing.T) {
 	}
 
 	got, err := svc.Replay(t.Context(), replay.Request{ID: "aaaaaaaaaaaaaaaaaaaaaaaa"})
-	if err != nil || got.Accepted {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Accepted {
 		t.Fatalf("nack replay = %+v %v", got, err)
 	}
 }

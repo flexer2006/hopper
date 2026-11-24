@@ -8,7 +8,12 @@ type HTTPRequest struct {
 	Cycle, Attempt int
 }
 
-type HTTPResult struct{ StatusCode, BytesRead int }
+type HTTPResult struct {
+	BodyErr    error
+	StatusCode int
+	BytesRead  int
+	Truncated  bool
+}
 
 type HTTP interface {
 	Post(ctx context.Context, req HTTPRequest) (HTTPResult, error)

@@ -1,4 +1,4 @@
-package persist
+package persistmem
 
 import (
 	"slices"
@@ -7,7 +7,37 @@ import (
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
+	"github.com/flexer2006/hopper/internal/persist"
 )
+
+type jobDoc struct {
+	persist.JobBase
+
+	Attempts        []attemptDoc
+	DispatchHistory []dispatchDoc
+	ReplayHistory   []replayDoc
+	Payload         []byte
+}
+
+type attemptDoc struct {
+	At           time.Time
+	Error        string
+	Outcome      string
+	FailureClass string
+	Cycle        int
+	Number       int
+	DurationMS   int
+	StatusCode   int
+}
+
+type dispatchDoc = persist.DispatchDoc
+
+type replayDoc struct {
+	At        time.Time
+	By        string
+	FromCycle int
+	ToCycle   int
+}
 
 func isDue(doc *jobDoc, now time.Time) bool {
 	if doc.NotBefore == nil {
@@ -22,14 +52,17 @@ func underStartCap(doc *jobDoc) bool {
 }
 
 func leaseExpired(doc *jobDoc, now time.Time) bool {
-	if doc.Status != string(domain.StatusRunning) || doc.ClaimExpiresAt == nil {
+	if doc.Status != string(domain.StatusRunning) {
 		return false
+	}
+
+	if doc.ClaimExpiresAt == nil {
+		return true
 	}
 
 	return doc.ClaimExpiresAt.Before(now)
 }
 
-//nolint:gocritic // hugeParam: dispatch intent value
 func rotateDispatch(doc *jobDoc, next dispatchDoc) {
 	prev := doc.Dispatch
 	hist := slices.Concat([]dispatchDoc{prev}, doc.DispatchHistory)
@@ -69,13 +102,13 @@ func applyCapDead(doc *jobDoc, now time.Time) {
 	rotateDispatch(doc, next)
 
 	doc.Status = string(domain.StatusDead)
+	doc.NotBefore = nil
 	doc.FenceToken = ""
 	doc.ClaimedBy = ""
 	doc.ClaimExpiresAt = nil
 	doc.UpdatedAt = now
 }
 
-//nolint:gocritic // hugeParam: deliver.OutcomeIn
 func applyOutcome(doc *jobDoc, now time.Time, in deliver.OutcomeIn) {
 	switch in.Status {
 	case domain.StatusSucceeded, domain.StatusQueued, domain.StatusDead:
@@ -93,6 +126,12 @@ func applyOutcome(doc *jobDoc, now time.Time, in deliver.OutcomeIn) {
 
 	if in.Status == domain.StatusSucceeded {
 		doc.NotBefore = nil
+
+		if doc.Dispatch.Status == dispatch.StatusPending {
+			published := now
+			doc.Dispatch.Status = dispatch.StatusPublished
+			doc.Dispatch.PublishedAt = &published
+		}
 
 		return
 	}
@@ -225,23 +264,23 @@ func applyMarkPublished(doc *jobDoc, now time.Time) {
 func classifySkip(doc *jobDoc, now time.Time) error {
 	switch domain.Status(doc.Status) {
 	case domain.StatusSucceeded, domain.StatusDead:
-		return ErrTerminal
+		return persist.ErrTerminal
 
 	case domain.StatusRunning:
 		if doc.ClaimExpiresAt != nil && !doc.ClaimExpiresAt.Before(now) {
-			return ErrLeaseHeld
+			return persist.ErrLeaseHeld
 		}
 
-		return ErrNotRunning
+		return persist.ErrNotRunning
 
 	case domain.StatusQueued:
 		if !isDue(doc, now) {
-			return ErrNotDue
+			return persist.ErrNotDue
 		}
 
-		return ErrClaimConflict
+		return persist.ErrClaimConflict
 
 	default:
-		return ErrNotFound
+		return persist.ErrNotFound
 	}
 }

@@ -1,4 +1,5 @@
 .git
+.github/
 .idea
 *.md
 deploy
@@ -12,5 +13,8 @@ coverage.*
 *.test
 *.log
 logo.png
+api/
+test/
+Taskfile.yml
 .golangci.yaml
-.go-arch-lint.yaml
+.go-arch-lint.yml

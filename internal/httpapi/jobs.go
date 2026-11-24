@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -45,7 +46,10 @@ func (h *Handler) createJob(w http.ResponseWriter, r *http.Request) {
 	rec.ProducerKey = key
 	rec.RequestHash = requestHash(raw)
 
-	out, err := h.enqueue.Enqueue(r.Context(), rec)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), h.writeBudget)
+	defer cancel()
+
+	out, err := h.enqueue.Enqueue(writeCtx, rec)
 	if err != nil {
 		h.writeEnqueueErr(w, err)
 
@@ -92,7 +96,7 @@ func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) getJob(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if !validJobID(id) {
+	if !domain.ValidJobID(id) {
 		writeErr(w, http.StatusBadRequest, "invalid job id", codeValidation)
 
 		return
@@ -116,7 +120,7 @@ func (h *Handler) getJob(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) replayJob(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if !validJobID(id) {
+	if !domain.ValidJobID(id) {
 		writeErr(w, http.StatusBadRequest, "invalid job id", codeValidation)
 
 		return
@@ -128,7 +132,10 @@ func (h *Handler) replayJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := h.replay.Replay(r.Context(), replay.Request{ID: id, By: ""})
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), h.writeBudget)
+	defer cancel()
+
+	out, err := h.replay.Replay(writeCtx, replay.Request{ID: id, By: ""})
 	if err != nil {
 		h.writeReplayErr(w, err)
 
@@ -168,6 +175,7 @@ func (h *Handler) parseCreate(r *http.Request) ([]byte, enqueue.Record, error) {
 		jsonv2.RejectUnknownMembers(true),
 		jsontext.AllowDuplicateNames(false),
 		jsontext.AllowInvalidUTF8(false),
+		jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(unmarshalStrictIntPtr)),
 	)
 	if err != nil {
 		return nil, enqueue.Record{}, errJSONSyntax
@@ -182,6 +190,14 @@ func (h *Handler) parseCreate(r *http.Request) ([]byte, enqueue.Record, error) {
 		return nil, enqueue.Record{}, errJSONSyntax
 	}
 
+	maxAttempts := domain.DefaultMaxAttempts
+	if req.MaxAttempts != nil {
+		maxAttempts = *req.MaxAttempts
+		if maxAttempts < domain.MinMaxAttempts || maxAttempts > domain.MaxMaxAttempts {
+			return nil, enqueue.Record{}, domain.ErrInvalidMaxAttempts
+		}
+	}
+
 	return raw, enqueue.Record{
 		Payload:     payload,
 		ID:          "",
@@ -189,8 +205,25 @@ func (h *Handler) parseCreate(r *http.Request) ([]byte, enqueue.Record, error) {
 		ProducerKey: "",
 		RequestHash: "",
 		Type:        domain.JobType(req.Type),
-		MaxAttempts: req.MaxAttempts,
+		MaxAttempts: maxAttempts,
 	}, nil
+}
+
+func unmarshalStrictIntPtr(dec *jsontext.Decoder, dst **int) error {
+	if dec.PeekKind() == 'n' {
+		return errJSONSyntax
+	}
+
+	var val int
+
+	err := jsonv2.UnmarshalDecode(dec, &val)
+	if err != nil {
+		return errJSONSyntax
+	}
+
+	*dst = &val
+
+	return nil
 }
 
 func (h *Handler) writeParseErr(w http.ResponseWriter, err error) {
@@ -242,19 +275,4 @@ func (h *Handler) writeReplayErr(w http.ResponseWriter, err error) {
 	default:
 		writeErr(w, http.StatusServiceUnavailable, "replay failed", codeServiceUnavailable)
 	}
-}
-
-func validJobID(id string) bool {
-	if len(id) != jobIDLen {
-		return false
-	}
-
-	for i := range len(id) {
-		ch := id[i]
-		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
-			return false
-		}
-	}
-
-	return true
 }

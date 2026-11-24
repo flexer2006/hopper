@@ -34,7 +34,6 @@ func NewService(store Store, pub Publisher) *Service {
 	return svc
 }
 
-//nolint:gocritic // hugeParam: enqueue.Record
 func (s *Service) Enqueue(ctx context.Context, rec Record) (Result, error) {
 	err := s.prepare(&rec)
 	if err != nil {
@@ -87,7 +86,6 @@ func (s *Service) prepare(rec *Record) error {
 	return nil
 }
 
-//nolint:gocritic // hugeParam: enqueue.Record
 func (s *Service) existing(ctx context.Context, rec Record) (Result, error) {
 	got, err := s.store.ByProducerKey(ctx, rec.ProducerKey)
 	if err != nil {
@@ -98,11 +96,7 @@ func (s *Service) existing(ctx context.Context, rec Record) (Result, error) {
 		return Result{}, ErrIdempotencyConflict
 	}
 
-	if got.DispatchStatus == dispatch.StatusPublished {
-		return Result{ID: got.ID, Accepted: true}, nil
-	}
-
-	if got.Kind == dispatch.IntentRetry {
+	if got.Generation > 1 || got.Status != domain.StatusQueued || got.DispatchStatus == dispatch.StatusPublished {
 		return Result{ID: got.ID, Accepted: true}, nil
 	}
 
@@ -123,10 +117,13 @@ func (s *Service) confirm(ctx context.Context, id string, generation int, queue,
 	}
 
 	err := s.pub.Publish(ctx, dispatch.Intent{
+		NotBefore:  nil,
 		ID:         id,
 		Queue:      queue,
 		Kind:       kind,
+		Reason:     "",
 		Generation: generation,
+		Cycle:      0,
 	})
 	if err != nil {
 		return Result{ID: id, Accepted: false}, nil //nolint:nilerr // 503 via Accepted

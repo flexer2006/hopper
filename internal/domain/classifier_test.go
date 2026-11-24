@@ -12,12 +12,13 @@ import (
 func TestClassifyHTTP(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		code    int
+	tests := [...]struct {
+		name string
+
 		outcome domain.Outcome
 		class   domain.FailureClass
 		wantErr error
+		code    int
 	}{
 		{
 			name:    "informational 1xx terminal",
@@ -100,11 +101,12 @@ func TestClassifyHTTP(t *testing.T) {
 func TestClassifyLocal(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		kind    domain.LocalKind
+	tests := [...]struct {
+		name string
+
 		class   domain.FailureClass
 		wantErr error
+		kind    domain.LocalKind
 	}{
 		{name: "transport", kind: domain.LocalTransport, class: domain.ClassRetryable},
 		{name: "dns timeout", kind: domain.LocalDNSTimeout, class: domain.ClassRetryable},
@@ -168,7 +170,7 @@ func TestBackoffAndDelayQueue(t *testing.T) {
 	t.Run("queues", func(t *testing.T) {
 		t.Parallel()
 
-		for _, seconds := range []int{1, 2, 4, 8, 16, 32, 60} {
+		for _, seconds := range [...]int{1, 2, 4, 8, 16, 32, 60} {
 			queue, err := domain.DelayQueue(seconds)
 			if err != nil {
 				t.Fatalf("DelayQueue(%d) err = %v", seconds, err)
@@ -180,11 +182,18 @@ func TestBackoffAndDelayQueue(t *testing.T) {
 			}
 		}
 
-		for _, seconds := range []int{0, 3, 64} {
+		for _, seconds := range [...]int{0, 3, 64} {
 			_, err := domain.DelayQueue(seconds)
 			if !errors.Is(err, domain.ErrInvalidBackoff) {
 				t.Fatalf("DelayQueue(%d) err = %v, want ErrInvalidBackoff", seconds, err)
 			}
+		}
+
+		buckets := domain.DelayBuckets()
+		queues := domain.DelayQueues()
+		if len(buckets) != 7 || len(queues) != len(buckets) || queues[0] != "jobs.delay.1s" ||
+			queues[6] != "jobs.delay.60s" {
+			t.Fatalf("DelayBuckets/DelayQueues = (%v, %v)", buckets, queues)
 		}
 	})
 }

@@ -3,39 +3,29 @@ package platform_test
 import (
 	"context"
 	"errors"
-	"os"
-	"runtime"
-	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/flexer2006/hopper/internal/platform"
 )
 
-type stubGraph struct {
-	err, startErr, stopErr error
-	started, stopped       bool
-}
-
 type stubProcess struct {
-	stubGraph
+	err, startErr, stopErr error
 
-	startTo, stopTo time.Duration
-	done            chan os.Signal
+	startTo, stopTo  time.Duration
+	wait             chan platform.ShutdownSignal
+	started, stopped bool
 }
 
-func (s *stubGraph) Err() error { return s.err }
+func (s *stubProcess) Err() error { return s.err }
 
-func (s *stubGraph) Start(context.Context) error {
+func (s *stubProcess) Start(_ context.Context) error {
 	s.started = true
 
 	return s.startErr
 }
 
-func (s *stubGraph) Stop(context.Context) error {
+func (s *stubProcess) Stop(_ context.Context) error {
 	s.stopped = true
 
 	return s.stopErr
@@ -45,122 +35,7 @@ func (s *stubProcess) StartTimeout() time.Duration { return s.startTo }
 
 func (s *stubProcess) StopTimeout() time.Duration { return s.stopTo }
 
-func (s *stubProcess) Done() <-chan os.Signal { return s.done }
-
-func leakUnreachableGoroutine() {
-	ch := make(chan struct{})
-	<-ch
-}
-
-func TestStartStop(t *testing.T) {
-	t.Parallel()
-
-	graphErr := errors.New("graph")
-	startErr := errors.New("start")
-	stopErr := errors.New("stop")
-
-	t.Run("ok", func(t *testing.T) {
-		t.Parallel()
-
-		app := new(stubGraph)
-		err := platform.StartStop(t.Context(), app)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		if !app.started || !app.stopped {
-			t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
-		}
-	})
-
-	t.Run("graph error skips start", func(t *testing.T) {
-		t.Parallel()
-
-		app := new(stubGraph{err: graphErr})
-		err := platform.StartStop(t.Context(), app)
-		if !errors.Is(err, graphErr) {
-			t.Fatalf("err = %v, want graph", err)
-		}
-
-		if app.started || app.stopped {
-			t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
-		}
-	})
-
-	t.Run("start error skips stop", func(t *testing.T) {
-		t.Parallel()
-
-		app := new(stubGraph{startErr: startErr})
-		err := platform.StartStop(t.Context(), app)
-		if !errors.Is(err, startErr) {
-			t.Fatalf("err = %v, want start", err)
-		}
-
-		if !app.started || app.stopped {
-			t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
-		}
-	})
-
-	t.Run("stop error", func(t *testing.T) {
-		t.Parallel()
-
-		app := new(stubGraph{stopErr: stopErr})
-		err := platform.StartStop(t.Context(), app)
-		if !errors.Is(err, stopErr) {
-			t.Fatalf("err = %v, want stop", err)
-		}
-	})
-}
-
-func TestStartStopCycles(t *testing.T) {
-	t.Parallel()
-
-	zeroApp := new(stubGraph)
-	err := platform.StartStopCycles(t.Context(), zeroApp, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !zeroApp.started || !zeroApp.stopped {
-		t.Fatalf("n=0 started=%v stopped=%v", zeroApp.started, zeroApp.stopped)
-	}
-
-	app := new(stubGraph)
-	err = platform.StartStopCycles(t.Context(), app, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if !app.started || !app.stopped {
-		t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
-	}
-
-	fail := new(stubGraph{startErr: errors.New("start")})
-	err = platform.StartStopCycles(t.Context(), fail, 2)
-	if err == nil {
-		t.Fatal("want cycle error")
-	}
-}
-
-func TestWriteTempConfig(t *testing.T) {
-	t.Parallel()
-
-	token := platform.ValidToken()
-
-	path, err := platform.WriteTempConfig(t.TempDir(), token)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cfg, err := platform.LoadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if cfg.APIToken != token {
-		t.Fatalf("APIToken = %q", cfg.APIToken)
-	}
-}
+func (s *stubProcess) Wait() <-chan platform.ShutdownSignal { return s.wait }
 
 func TestRunProcess(t *testing.T) {
 	t.Parallel()
@@ -168,13 +43,13 @@ func TestRunProcess(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		t.Parallel()
 
-		done := make(chan os.Signal)
-		close(done)
+		wait := make(chan platform.ShutdownSignal)
+		close(wait)
 
 		app := new(stubProcess{
 			startTo: time.Second,
 			stopTo:  time.Second,
-			done:    done,
+			wait:    wait,
 		})
 
 		err := platform.RunProcess("api", app)
@@ -195,7 +70,7 @@ func TestRunProcess(t *testing.T) {
 			err:     graphErr,
 			startTo: time.Second,
 			stopTo:  time.Second,
-			done:    make(chan os.Signal),
+			wait:    make(chan platform.ShutdownSignal),
 		})
 
 		err := platform.RunProcess("api", app)
@@ -212,7 +87,7 @@ func TestRunProcess(t *testing.T) {
 			startErr: startErr,
 			startTo:  time.Second,
 			stopTo:   time.Second,
-			done:     make(chan os.Signal),
+			wait:     make(chan platform.ShutdownSignal),
 		})
 
 		err := platform.RunProcessWithContext(t.Context(), "api", app)
@@ -228,15 +103,15 @@ func TestRunProcess(t *testing.T) {
 	t.Run("stop error", func(t *testing.T) {
 		t.Parallel()
 
-		done := make(chan os.Signal)
-		close(done)
+		wait := make(chan platform.ShutdownSignal)
+		close(wait)
 
 		stopErr := errors.New("stop boom")
 		app := new(stubProcess{
 			stopErr: stopErr,
 			startTo: time.Second,
 			stopTo:  time.Second,
-			done:    done,
+			wait:    wait,
 		})
 
 		err := platform.RunProcessWithContext(t.Context(), "worker", app)
@@ -249,6 +124,48 @@ func TestRunProcess(t *testing.T) {
 		}
 	})
 
+	t.Run("non-zero exit code runs stop and returns ErrExitCode", func(t *testing.T) {
+		t.Parallel()
+
+		wait := make(chan platform.ShutdownSignal, 1)
+		wait <- platform.ShutdownSignal{ExitCode: 1}
+
+		app := new(stubProcess{
+			startTo: time.Second,
+			stopTo:  time.Second,
+			wait:    wait,
+		})
+
+		err := platform.RunProcessWithContext(t.Context(), "worker", app)
+		if !errors.Is(err, platform.ErrExitCode) {
+			t.Fatalf("err = %v, want ErrExitCode", err)
+		}
+
+		if !app.started || !app.stopped {
+			t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
+		}
+	})
+
+	t.Run("non-zero exit code plus stop error joins both", func(t *testing.T) {
+		t.Parallel()
+
+		wait := make(chan platform.ShutdownSignal, 1)
+		wait <- platform.ShutdownSignal{ExitCode: 2}
+
+		stopErr := errors.New("stop boom")
+		app := new(stubProcess{
+			stopErr: stopErr,
+			startTo: time.Second,
+			stopTo:  time.Second,
+			wait:    wait,
+		})
+
+		err := platform.RunProcessWithContext(t.Context(), "worker", app)
+		if !errors.Is(err, stopErr) || !errors.Is(err, platform.ErrExitCode) {
+			t.Fatalf("err = %v, want stopErr and ErrExitCode", err)
+		}
+	})
+
 	t.Run("context cancel stops process cleanly", func(t *testing.T) {
 		t.Parallel()
 
@@ -258,32 +175,13 @@ func TestRunProcess(t *testing.T) {
 		app := new(stubProcess{
 			startTo: time.Second,
 			stopTo:  time.Second,
-			done:    make(chan os.Signal),
+			wait:    make(chan platform.ShutdownSignal),
 		})
 
 		err := platform.RunProcessWithContext(ctx, "worker", app)
 		if err != nil {
 			t.Fatalf("RunProcessWithContext: %v", err)
 		}
-
-		if !app.started || !app.stopped {
-			t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
-		}
-	})
-}
-
-func TestStartStopCyclesSynctest(t *testing.T) {
-	t.Parallel()
-
-	synctest.Test(t, func(t *testing.T) {
-		app := new(stubGraph)
-
-		err := platform.StartStopCycles(t.Context(), app, 3)
-		if err != nil {
-			t.Fatalf("StartStopCycles: %v", err)
-		}
-
-		synctest.Wait()
 
 		if !app.started || !app.stopped {
 			t.Fatalf("started=%v stopped=%v", app.started, app.stopped)
@@ -299,14 +197,6 @@ func TestShutdownSignalsUnix(t *testing.T) {
 		t.Fatalf("len(ShutdownSignals) = %d, want 2", len(sigs))
 	}
 
-	if !platform.IsShutdownSignal(unix.SIGTERM) || !platform.IsShutdownSignal(unix.SIGINT) {
-		t.Fatal("SIGTERM and SIGINT must be recognized shutdown signals")
-	}
-
-	if platform.IsShutdownSignal(unix.SIGUSR1) {
-		t.Fatal("SIGUSR1 must not be recognized as a shutdown signal")
-	}
-
 	sigCtx, stop := platform.NotifyShutdown(t.Context())
 	if sigCtx.Err() != nil {
 		stop()
@@ -318,46 +208,4 @@ func TestShutdownSignalsUnix(t *testing.T) {
 	if !errors.Is(sigCtx.Err(), context.Canceled) {
 		t.Fatalf("NotifyShutdown after stop() Err() = %v, want context.Canceled", sigCtx.Err())
 	}
-}
-
-func TestGoroutineLeakDiagnostics(t *testing.T) {
-	t.Parallel()
-
-	if platform.GoroutineCount() == 0 {
-		t.Fatal("GoroutineCount() = 0, want > 0")
-	}
-
-	before, err := platform.DetectLeakedGoroutines()
-	if err != nil {
-		t.Fatalf("DetectLeakedGoroutines(before): %v", err)
-	}
-
-	if before.Count != 0 {
-		t.Fatalf("initial leaked = %d, profile:\n%s", before.Count, before.Profile)
-	}
-
-	go leakUnreachableGoroutine()
-
-	for range 20 {
-		runtime.Gosched()
-		runtime.GC()
-
-		after, detectErr := platform.DetectLeakedGoroutines()
-		if detectErr != nil {
-			t.Fatalf("DetectLeakedGoroutines(after): %v", detectErr)
-		}
-
-		if after.Count > before.Count && strings.Contains(after.Profile, "leakUnreachableGoroutine") {
-			return
-		}
-
-		time.Sleep(time.Millisecond)
-	}
-
-	after, err := platform.DetectLeakedGoroutines()
-	if err != nil {
-		t.Fatalf("DetectLeakedGoroutines(final): %v", err)
-	}
-
-	t.Fatalf("expected goroutineleak profile to detect leaked goroutine, got count=%d:\n%s", after.Count, after.Profile)
 }

@@ -9,7 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/flexer2006/hopper/internal/platform"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 func FuzzCreateJobBody(f *testing.F) {
@@ -34,7 +34,7 @@ func FuzzCreateJobBody(f *testing.F) {
 		sum := sha256.Sum256(body)
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/jobs", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+platform.ValidToken())
+		req.Header.Set("Authorization", "Bearer "+testutil.ValidToken())
 		req.Header.Set("Idempotency-Key", hex.EncodeToString(sum[:8]))
 		rec := httptest.NewRecorder()
 		fx.h.ServeHTTP(rec, req)

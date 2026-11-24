@@ -88,5 +88,9 @@ func (s *Store) mapCAS(doc *jobDoc, err error) (dispatch.Intent, error) {
 		return dispatch.Intent{}, err
 	}
 
+	if doc == nil {
+		return dispatch.Intent{}, dispatch.ErrNotFound
+	}
+
 	return doc.intent(), nil
 }

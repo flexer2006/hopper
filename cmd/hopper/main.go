@@ -1,55 +1,73 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/flexer2006/hopper/internal/fxx/fapi"
 	"github.com/flexer2006/hopper/internal/fxx/fworker"
-	"github.com/flexer2006/hopper/internal/platform"
 )
 
 const (
-	exitFail = 1
-	exitIO   = 2
+	modeAPI       = "api"
+	modeWorker    = "worker"
+	modeHealth    = "health"
+	healthTimeout = 5 * time.Second
+	exitFailure   = 1
+	usageText     = "Usage: hopper <api|worker|health <api|worker>>\n"
 )
+
+var errInvalidMode = errors.New("invalid process mode")
 
 func main() {
 	err := run(os.Args[1:])
 	if err != nil {
-		_, writeErr := os.Stderr.WriteString("hopper: " + err.Error() + "\n")
-		if writeErr != nil {
-			os.Exit(exitIO)
-		}
-
-		os.Exit(exitFail)
+		_, _ = os.Stderr.WriteString("hopper: " + err.Error() + "\n")
+		os.Exit(exitFailure)
 	}
 }
 
 func run(args []string) error {
-	mode, err := platform.ParseMode(args)
-	if errors.Is(err, platform.ErrHelp) {
-		_, writeErr := os.Stderr.WriteString(platform.Usage)
-		if writeErr != nil {
-			return fmt.Errorf("write usage: %w", writeErr)
+	if len(args) == 1 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			_, err := os.Stderr.WriteString(usageText)
+			if err != nil {
+				return fmt.Errorf("write usage: %w", err)
+			}
+
+			return nil
+
+		case modeAPI:
+			return fapi.Run()
+
+		case modeWorker:
+			return fworker.Run()
 		}
-
-		return nil
 	}
 
-	if err != nil {
-		return err
+	if len(args) == 2 && args[0] == modeHealth {
+		return runHealth(args[1])
 	}
 
-	switch mode {
-	case platform.ModeAPI:
-		return fapi.Run()
+	return fmt.Errorf("%w: %v", errInvalidMode, args)
+}
 
-	case platform.ModeWorker:
-		return fworker.Run()
+func runHealth(target string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
+	defer cancel()
+
+	switch target {
+	case modeAPI:
+		return fapi.CheckHealth(ctx)
+
+	case modeWorker:
+		return fworker.CheckHealth(ctx)
 
 	default:
-		return platform.ErrInvalidMode
+		return fmt.Errorf("%w: %q", errInvalidMode, target)
 	}
 }

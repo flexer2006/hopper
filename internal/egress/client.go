@@ -47,8 +47,6 @@ var (
 	errDialMismatch = errors.New("dial address is not the pinned ip")
 )
 
-func New() *Client { return NewWithLimits(0, 0) }
-
 func NewWithLimits(timeout time.Duration, maxBody int64) *Client {
 	client := new(Client{
 		lookup:  nil,
@@ -125,7 +123,7 @@ func (c *Client) roundTrip(
 	req.Header.Set("Idempotency-Key", domain.OutboundIdempotencyKey(in.JobID, in.Cycle, in.Attempt))
 	req.Header.Set("Content-Type", "application/json")
 
-	client := new(http.Client{ //nolint:exhaustruct_v5 // Timeout is the request context; Jar unused
+	client := new(http.Client{
 		Transport:     c.transport(pin, serverName),
 		CheckRedirect: rejectRedirect,
 	})
@@ -139,26 +137,29 @@ func (c *Client) roundTrip(
 	n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, limit+1))
 	closeErr := resp.Body.Close()
 
-	if readErr != nil {
-		return deliver.HTTPResult{}, fmt.Errorf("egress read: %w", readErr)
+	res := deliver.HTTPResult{
+		StatusCode: resp.StatusCode,
+		BytesRead:  int(min(n, limit)),
+		Truncated:  n > limit,
 	}
 
-	if closeErr != nil {
-		return deliver.HTTPResult{}, fmt.Errorf("egress close: %w", closeErr)
+	switch {
+	case readErr != nil:
+		res.BodyErr = fmt.Errorf("egress read: %w", readErr)
+	case closeErr != nil:
+		res.BodyErr = fmt.Errorf("egress close: %w", closeErr)
+	case res.Truncated:
+		res.BodyErr = ErrBodyLimit
 	}
 
-	if n > limit {
-		return deliver.HTTPResult{}, ErrBodyLimit
-	}
-
-	return deliver.HTTPResult{StatusCode: resp.StatusCode, BytesRead: int(n)}, nil
+	return res, nil
 }
 
 func (c *Client) transport(pin netip.AddrPort, serverName string) *http.Transport {
 	protos := new(http.Protocols)
 	protos.SetHTTP1(true)
 
-	cfg := new(tls.Config{ //nolint:exhaustruct_v5 // InsecureSkipVerify stays false; system or injected roots
+	cfg := new(tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ServerName: serverName,
 		RootCAs:    c.roots,
@@ -166,7 +167,7 @@ func (c *Client) transport(pin netip.AddrPort, serverName string) *http.Transpor
 
 	want := pin.String()
 
-	return new(http.Transport{ //nolint:exhaustruct_v5 // per-attempt isolated transport; zeros are protocol defaults
+	return new(http.Transport{
 		Proxy:                 noProxy,
 		ForceAttemptHTTP2:     false,
 		DisableKeepAlives:     true,
@@ -198,7 +199,7 @@ func (c *Client) dialTCP(ctx context.Context, network, addr string) (net.Conn, e
 		return c.dial(ctx, network, addr)
 	}
 
-	d := net.Dialer{Timeout: dialTimeout} //nolint:exhaustruct_v5 // Deadline/KeepAlive zeros are fine
+	d := net.Dialer{Timeout: dialTimeout}
 
 	conn, err := d.DialContext(ctx, network, addr)
 	if err != nil {
@@ -287,6 +288,9 @@ func parseAddrPort(ip netip.Addr, port string) (netip.AddrPort, error) {
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
 		return netip.AddrPort{}, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	if n == 0 {
+		return netip.AddrPort{}, fmt.Errorf("%w: %w", ErrInvalidRequest, strconv.ErrRange)
 	}
 
 	return netip.AddrPortFrom(ip.Unmap().WithZone(""), uint16(n)), nil

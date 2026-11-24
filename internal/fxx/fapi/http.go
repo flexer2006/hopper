@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/flexer2006/hopper/internal/enqueue"
+	"github.com/flexer2006/hopper/internal/fxx"
 	"github.com/flexer2006/hopper/internal/httpapi"
 	"github.com/flexer2006/hopper/internal/platform"
 	"github.com/flexer2006/hopper/internal/query"
@@ -42,11 +43,7 @@ const (
 	maxHeaderValues   = 64
 )
 
-func startHTTP(in httpIn) { //nolint:gocritic // hugeParam: fx.In composition
-	if in.Cfg == nil {
-		return
-	}
-
+func startHTTP(in httpIn) {
 	handler := httpapi.New(httpOptions(in))
 
 	var (
@@ -100,7 +97,7 @@ func startHTTP(in httpIn) { //nolint:gocritic // hugeParam: fx.In composition
 				stopFn()
 			}
 
-			waitErr := waitDone(stopCtx, &wg)
+			waitErr := fxx.WaitDone(stopCtx, &wg)
 
 			joinErr := errors.Join(err, waitErr)
 			if joinErr != nil {
@@ -123,44 +120,26 @@ func newHTTPServer(baseCtx context.Context, addr string, handler http.Handler) *
 	srv.MaxHeaderBytes = maxHeaderBytes
 	srv.MaxHeaderValueCount = maxHeaderValues
 	srv.ErrorLog = log.New(io.Discard, "", 0)
-	srv.BaseContext = func(net.Listener) context.Context {
+	srv.BaseContext = func(_ net.Listener) context.Context {
 		return baseCtx
 	}
 
 	return srv
 }
 
-func waitDone(ctx context.Context, wg *sync.WaitGroup) error {
-	done := make(chan struct{})
-
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return nil
-
-	case <-ctx.Done():
-		return ctx.Err()
+func httpOptions(in httpIn) httpapi.Options {
+	return httpapi.Options{
+		Log:             in.Log,
+		Enqueue:         in.Enqueue,
+		Query:           in.Query,
+		Replay:          in.Replay,
+		Checks:          in.Checks,
+		Token:           in.Cfg.APIToken,
+		MaxRequestBytes: in.Cfg.MaxRequestBytes,
+		MaxPayloadBytes: in.Cfg.MaxPayloadBytes,
+		JSONMaxDepth:    in.Cfg.JSONMaxDepth,
+		RateLimitRPM:    in.Cfg.RateLimitRPM,
+		RateLimitBurst:  in.Cfg.RateLimitBurst,
+		TrustXFFHops:    in.Cfg.TrustXFFHops,
 	}
-}
-
-func httpOptions(in httpIn) httpapi.Options { //nolint:gocritic // hugeParam: fx.In composition
-	opts := new(httpapi.Options)
-	opts.Log = in.Log
-	opts.Enqueue = in.Enqueue
-	opts.Query = in.Query
-	opts.Replay = in.Replay
-	opts.Checks = in.Checks
-	opts.Token = in.Cfg.APIToken
-	opts.MaxRequestBytes = in.Cfg.MaxRequestBytes
-	opts.MaxPayloadBytes = in.Cfg.MaxPayloadBytes
-	opts.JSONMaxDepth = in.Cfg.JSONMaxDepth
-	opts.RateLimitRPM = in.Cfg.RateLimitRPM
-	opts.RateLimitBurst = in.Cfg.RateLimitBurst
-	opts.TrustXFFHops = in.Cfg.TrustXFFHops
-
-	return *opts
 }

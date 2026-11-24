@@ -15,7 +15,7 @@ func TestParseTarget(t *testing.T) {
 
 	oversize := "https://example.com/" + strings.Repeat("x", domain.MaxTargetRunes)
 
-	tests := []struct {
+	tests := [...]struct {
 		name    string
 		raw     string
 		wantErr error
@@ -23,12 +23,35 @@ func TestParseTarget(t *testing.T) {
 		{name: "https", raw: "https://example.com/hook"},
 		{name: "http", raw: "http://example.com/hook"},
 		{name: "uppercase scheme", raw: "HTTPS://example.com/hook"},
+		{name: "valid port", raw: "https://example.com:8443/hook"},
+		{name: "valid port max", raw: "https://example.com:65535/hook"},
 		{name: "empty", raw: "", wantErr: domain.ErrInvalidTarget},
 		{name: "relative", raw: "/hook", wantErr: domain.ErrInvalidTarget},
 		{name: "ftp", raw: "ftp://example.com/", wantErr: domain.ErrInvalidTarget},
 		{name: "userinfo", raw: "https://user@" + "example.com/", wantErr: domain.ErrInvalidTarget},
 		{name: "opaque", raw: "http:opaque", wantErr: domain.ErrInvalidTarget},
 		{name: "empty host", raw: "https://", wantErr: domain.ErrInvalidTarget},
+		{name: "empty hostname with port", raw: "https://:8080/hook", wantErr: domain.ErrInvalidTarget},
+		{name: "trailing empty colon", raw: "https://example.com:/hook", wantErr: domain.ErrInvalidTarget},
+		{
+			name:    "ipv6 trailing empty colon",
+			raw:     "http://[2001:4860:4860::8888]:/hook",
+			wantErr: domain.ErrInvalidTarget,
+		},
+		{name: "port zero", raw: "https://example.com:0/hook", wantErr: domain.ErrInvalidTarget},
+		{name: "port overflow", raw: "https://example.com:65536/hook", wantErr: domain.ErrInvalidTarget},
+		{name: "ipv6 zone", raw: "http://[fe80::1%25eth0]/hook", wantErr: domain.ErrInvalidTarget},
+		{name: "ipv6 public zone", raw: "http://[2001:4860:4860::8888%25eth0]/hook", wantErr: domain.ErrInvalidTarget},
+		{
+			name:    "ipv6 empty zone percent",
+			raw:     "http://[2001:4860:4860::8888%25]/hook",
+			wantErr: domain.ErrInvalidTarget,
+		},
+		{
+			name:    "hostname percent",
+			raw:     "http://example%25.com/hook",
+			wantErr: domain.ErrInvalidTarget,
+		},
 		{name: "bad parse", raw: "http://[", wantErr: domain.ErrInvalidTarget},
 		{name: "too long", raw: oversize, wantErr: domain.ErrInvalidTarget},
 	}
@@ -93,22 +116,22 @@ func TestOutboundIdempotencyKey(t *testing.T) {
 		t.Fatalf("RecordFailure() err = %v", err)
 	}
 
-	if claimErr := job.Claim(); claimErr != nil {
-		t.Fatalf("Claim() err = %v", claimErr)
-	}
+	job.Status = domain.StatusRunning
+	job.DeliveryStarts++
 
 	next := domain.OutboundIdempotencyKey(job.ID, job.Cycle, job.AttemptNumber())
 	if next != "hopper/job-1/0/2" {
-		t.Fatalf("retry key = %q, want hopper/job-1/0/2 (AT-IDEM-07)", next)
+		t.Fatalf("retry key = %q, want hopper/job-1/0/2", next)
 	}
 }
 
 func TestAttemptValidate(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		row     domain.Attempt
+	tests := [...]struct {
+		row  domain.Attempt
+		name string
+
 		wantErr error
 	}{
 		{

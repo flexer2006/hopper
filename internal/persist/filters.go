@@ -12,7 +12,7 @@ import (
 func dueClause() bson.D {
 	return bson.D{{Key: "$or", Value: bson.A{
 		bson.D{{Key: fNotBefore, Value: bson.D{{Key: opExists, Value: false}}}},
-		bson.D{{Key: opExpr, Value: bson.D{{Key: "$lte", Value: bson.A{"$not_before", serverNow}}}}},
+		bson.D{{Key: opExpr, Value: bson.D{{Key: "$lte", Value: bson.A{pathNotBefore, serverNow}}}}},
 	}}}
 }
 
@@ -77,13 +77,19 @@ func MarkPublishedPipeline() mongo.Pipeline {
 	}
 }
 
-func OutcomeFilter(id, fence string, cycle int) bson.D {
-	return bson.D{
+func OutcomeFilter(id, fence string, cycle, generation int) bson.D {
+	filter := bson.D{
 		{Key: fID, Value: id},
 		{Key: fFenceToken, Value: fence},
 		{Key: fStatus, Value: string(domain.StatusRunning)},
 		{Key: fCycle, Value: cycle},
 	}
+
+	if generation > 0 {
+		filter = append(filter, bson.E{Key: fDispatchGen, Value: generation})
+	}
+
+	return filter
 }
 
 func LeaseScanFilter() bson.D {
@@ -109,7 +115,15 @@ func ReplayFilter(id string) bson.D {
 	}
 }
 
-func PendingFilter() bson.D { return bson.D{{Key: fDispatchStatus, Value: dispatch.StatusPending}} }
+func PendingFilter() bson.D {
+	return bson.D{
+		{Key: fStatus, Value: bson.D{{Key: "$in", Value: bson.A{
+			string(domain.StatusQueued),
+			string(domain.StatusDead),
+		}}}},
+		{Key: fDispatchStatus, Value: dispatch.StatusPending},
+	}
+}
 
 func healingAgeClause(ageMs int64) bson.D {
 	return bson.D{{Key: "$or", Value: bson.A{
@@ -161,7 +175,19 @@ func NotDueFilter(id string) bson.D {
 		{Key: fID, Value: id},
 		{Key: fStatus, Value: string(domain.StatusQueued)},
 		{Key: fNotBefore, Value: bson.D{{Key: opExists, Value: true}}},
-		{Key: opExpr, Value: bson.D{{Key: "$gt", Value: bson.A{"$not_before", serverNow}}}},
+		{Key: opExpr, Value: bson.D{{Key: "$gt", Value: bson.A{pathNotBefore, serverNow}}}},
+	}
+}
+
+func NotDueRetryFilter(id string, generation int) bson.D {
+	return bson.D{
+		{Key: fID, Value: id},
+		{Key: fStatus, Value: string(domain.StatusQueued)},
+		{Key: fDispatchGen, Value: generation},
+		{Key: fDispatchStatus, Value: dispatch.StatusPending},
+		{Key: fDispatchIntent, Value: dispatch.IntentRetry},
+		{Key: fNotBefore, Value: bson.D{{Key: opExists, Value: true}}},
+		{Key: opExpr, Value: bson.D{{Key: "$gt", Value: bson.A{pathNotBefore, serverNow}}}},
 	}
 }
 
@@ -172,18 +198,24 @@ func IndexModels() []mongo.IndexModel {
 			Options: options.Index().SetUnique(true).SetName("producer_idempotency_key_unique"),
 		},
 		{
-			Keys:    bson.D{{Key: fStatus, Value: 1}, {Key: fUpdatedAt, Value: 1}},
+			Keys:    bson.D{{Key: fStatus, Value: 1}, {Key: fUpdatedAt, Value: -1}},
 			Options: options.Index().SetName("status_updated_at"),
 		},
 		{
-			Keys: bson.D{{Key: fDispatchStatus, Value: 1}},
+			Keys: bson.D{
+				{Key: fStatus, Value: 1},
+				{Key: fDispatchStatus, Value: 1},
+				{Key: fDispatchCreatedAt, Value: 1},
+			},
 			Options: options.Index().SetName("dispatch_pending").SetPartialFilterExpression(bson.D{
 				{Key: fDispatchStatus, Value: dispatch.StatusPending},
 			}),
 		},
 		{
-			Keys:    bson.D{{Key: fStatus, Value: 1}, {Key: fClaimExpiresAt, Value: 1}},
-			Options: options.Index().SetName("status_claim_expires_at"),
+			Keys: bson.D{{Key: fStatus, Value: 1}, {Key: fClaimExpiresAt, Value: 1}},
+			Options: options.Index().SetName("status_claim_expires_at").SetPartialFilterExpression(bson.D{
+				{Key: fStatus, Value: string(domain.StatusRunning)},
+			}),
 		},
 		{
 			Keys:    bson.D{{Key: fStatus, Value: 1}, {Key: fNotBefore, Value: 1}},

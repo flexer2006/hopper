@@ -1,9 +1,6 @@
 package domain
 
-import (
-	"fmt"
-	"strconv"
-)
+import "fmt"
 
 func (j *Job) RecordSuccess(row *Attempt) error {
 	if j.Status != StatusRunning {
@@ -58,7 +55,7 @@ func (j *Job) RecordFailure(row *Attempt) (Route, error) {
 	}
 
 	row.Outcome = OutcomeFailure
-	row.Error = truncateRunes(row.Error, maxErrorRunes)
+	row.Error = TruncateRunes(row.Error, MaxErrorRunes)
 
 	prepared, prepErr := j.prepareRow(row)
 	if prepErr != nil {
@@ -124,7 +121,7 @@ func previewRoute(class FailureClass, attemptsBefore, attemptsAfter, maxAttempts
 			return Route{}, backErr
 		}
 
-		queue := delayQueuePrefix + strconv.Itoa(seconds) + delayQueueSuffix
+		queue, _ := DelayQueue(seconds)
 
 		return Route{Queue: queue, Status: StatusQueued, DelaySeconds: seconds}, nil
 	default:

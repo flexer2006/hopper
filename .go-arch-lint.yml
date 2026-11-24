@@ -153,7 +153,6 @@ deps:
     mayDependOn:
       - platform
       - dispatch
-      - egress
     canUse:
       - zap
 
@@ -207,19 +206,24 @@ deps:
     canUse: []
 
   fxx:
-    mayDependOn: []
-    anyVendorDeps: true
-
-  fboot:
     mayDependOn:
       - platform
       - persist
       - broker
     canUse:
       - fx
+      - zap
+      - amqp
+
+  fboot:
+    mayDependOn:
+      - platform
+    canUse:
+      - fx
 
   fapi:
     mayDependOn:
+      - fxx
       - fboot
       - platform
       - httpapi
@@ -237,6 +241,7 @@ deps:
 
   fworker:
     mayDependOn:
+      - fxx
       - fboot
       - platform
       - worker
@@ -245,7 +250,6 @@ deps:
       - persist
       - broker
       - egress
-      - httpapi
     canUse:
       - fx
       - zap
@@ -256,9 +260,14 @@ deps:
     mayDependOn:
       - fapi
       - fworker
-      - platform
     canUse: []
 
   testutil:
-    mayDependOn: []
+    mayDependOn:
+      - persist
+      - enqueue
+      - query
+      - replay
+      - deliver
+      - dispatch
     anyVendorDeps: true

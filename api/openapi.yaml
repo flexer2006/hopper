@@ -79,11 +79,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Inserted; confirm failed. Body includes job id.
+          description: Service unavailable (confirm failed with job id, or backing store unavailable)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ServiceUnavailableResponse'
+                oneOf:
+                  - $ref: '#/components/schemas/ServiceUnavailableResponse'
+                  - $ref: '#/components/schemas/ErrorResponse'
     get:
       operationId: listJobs
       tags: [jobs]
@@ -121,6 +123,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Backing store unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/jobs/{id}:
     get:
       operationId: getJob
@@ -135,6 +143,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Job'
+        '400':
+          description: Invalid job id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Unauthorized
           content:
@@ -143,6 +157,18 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limited
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Backing store unavailable
           content:
             application/json:
               schema:
@@ -161,6 +187,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ReplayJobResponse'
+        '400':
+          description: Invalid job id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Unauthorized
           content:
@@ -174,17 +206,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Job is not dead
+          description: Job is not dead or replay limit (20) reached
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limited
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: Confirm failed. Body includes job id.
+          description: Service unavailable (confirm failed with job id, or backing store unavailable)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ServiceUnavailableResponse'
+                oneOf:
+                  - $ref: '#/components/schemas/ServiceUnavailableResponse'
+                  - $ref: '#/components/schemas/ErrorResponse'
   /healthz:
     get:
       operationId: healthCheck
@@ -433,6 +473,7 @@ components:
             - payload_too_large
             - service_unavailable
             - rate_limited
+            - internal_error
     ServiceUnavailableResponse:
       type: object
       additionalProperties: false

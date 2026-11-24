@@ -14,7 +14,7 @@ import (
 	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/persist"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
 type stubPub struct{ err error }
@@ -25,9 +25,17 @@ type recIntents struct {
 	mu  sync.Mutex
 }
 
+type failingInsertStore struct{ *persistmem.Store }
+
+type staticExistingStore struct {
+	*persistmem.Store
+
+	existing enqueue.Existing
+}
+
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
-func (s stubPub) Publish(context.Context, dispatch.Intent) error { return s.err }
+func (s stubPub) Publish(_ context.Context, _ dispatch.Intent) error { return s.err }
 
 func (p *recIntents) Publish(_ context.Context, in dispatch.Intent) error {
 	p.mu.Lock()
@@ -61,18 +69,24 @@ func rec(key, hash, target string) enqueue.Record {
 func TestEnqueueInsertConfirm(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
 
 	out, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !out.Accepted || out.ID == "" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !out.Accepted || out.ID == "" {
 		t.Fatalf("out=%+v err=%v", out, err)
 	}
 
 	again, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !again.Accepted || again.ID != out.ID {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !again.Accepted || again.ID != out.ID {
 		t.Fatalf("retry out=%+v err=%v", again, err)
 	}
 }
@@ -80,7 +94,7 @@ func TestEnqueueInsertConfirm(t *testing.T) {
 func TestEnqueueIdempotencyConflict(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
@@ -99,13 +113,16 @@ func TestEnqueueIdempotencyConflict(t *testing.T) {
 func TestEnqueueConfirmFail(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{err: errors.New("nack")})
 
 	out, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || out.Accepted || out.ID == "" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Accepted || out.ID == "" {
 		t.Fatalf("out=%+v err=%v", out, err)
 	}
 }
@@ -113,7 +130,7 @@ func TestEnqueueConfirmFail(t *testing.T) {
 func TestEnqueueRejects(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
@@ -144,13 +161,16 @@ func TestEnqueueRejects(t *testing.T) {
 func TestEnqueueNilPublisher(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, nil)
 
 	out, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || out.Accepted {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Accepted {
 		t.Fatalf("nil pub out=%+v err=%v", out, err)
 	}
 }
@@ -158,14 +178,17 @@ func TestEnqueueNilPublisher(t *testing.T) {
 func TestEnqueueDuplicatePendingRetryDoesNotPublishJobs(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	pub := new(recIntents)
 	svc := enqueue.NewService(st, pub)
 
 	first, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !first.Accepted {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !first.Accepted {
 		t.Fatalf("first out=%+v err=%v", first, err)
 	}
 
@@ -174,7 +197,7 @@ func TestEnqueueDuplicatePendingRetryDoesNotPublishJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           first.ID,
 		FenceToken:   claimed.FenceToken,
 		Queue:        "jobs.delay.60s",
@@ -189,7 +212,10 @@ func TestEnqueueDuplicatePendingRetryDoesNotPublishJobs(t *testing.T) {
 
 	before := pub.count()
 	again, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !again.Accepted || again.ID != first.ID {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !again.Accepted || again.ID != first.ID {
 		t.Fatalf("retry out=%+v err=%v", again, err)
 	}
 
@@ -201,14 +227,17 @@ func TestEnqueueDuplicatePendingRetryDoesNotPublishJobs(t *testing.T) {
 func TestEnqueuePendingConfirmRetryAfterFail(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	pub := &recIntents{err: errors.New("nack")}
 	svc := enqueue.NewService(st, pub)
 
 	first, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || first.Accepted || first.ID == "" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if first.Accepted || first.ID == "" {
 		t.Fatalf("first out=%+v err=%v", first, err)
 	}
 
@@ -219,7 +248,10 @@ func TestEnqueuePendingConfirmRetryAfterFail(t *testing.T) {
 	pub.err = nil
 
 	again, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !again.Accepted || again.ID != first.ID {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !again.Accepted || again.ID != first.ID {
 		t.Fatalf("retry out=%+v err=%v", again, err)
 	}
 
@@ -231,14 +263,17 @@ func TestEnqueuePendingConfirmRetryAfterFail(t *testing.T) {
 func TestEnqueuePublishedShortCircuit(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(func() time.Time {
+	st := persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, time.Second)
 	pub := new(recIntents)
 	svc := enqueue.NewService(st, pub)
 
 	first, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !first.Accepted {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !first.Accepted {
 		t.Fatalf("first out=%+v err=%v", first, err)
 	}
 
@@ -249,11 +284,154 @@ func TestEnqueuePublishedShortCircuit(t *testing.T) {
 
 	before := pub.count()
 	again, err := svc.Enqueue(t.Context(), rec("k1", strings.Repeat("a", 64), "https://example.invalid/h"))
-	if err != nil || !again.Accepted || again.ID != first.ID {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !again.Accepted || again.ID != first.ID {
 		t.Fatalf("published retry out=%+v err=%v", again, err)
 	}
 
 	if pub.count() != before {
 		t.Fatalf("published short-circuit published n=%d before=%d", pub.count(), before)
+	}
+}
+
+func (failingInsertStore) Insert(_ context.Context, _ enqueue.Record) error {
+	return errors.New("mongo write failed")
+}
+
+func TestEnqueueInsertFailureSurfacesError(t *testing.T) {
+	t.Parallel()
+
+	st := persistmem.New(func() time.Time {
+		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	}, time.Second)
+	svc := enqueue.NewService(failingInsertStore{Store: st}, stubPub{})
+
+	_, err := svc.Enqueue(t.Context(), rec("k-fail", strings.Repeat("a", 64), "https://example.invalid/h"))
+	if err == nil {
+		t.Fatal("expected insert error")
+	}
+}
+
+func (*staticExistingStore) Insert(_ context.Context, _ enqueue.Record) error {
+	return enqueue.ErrDuplicateKey
+}
+
+func (s *staticExistingStore) ByProducerKey(_ context.Context, _ string) (enqueue.Existing, error) {
+	return s.existing, nil
+}
+
+func TestEnqueueDuplicateProgressedJobsShortCircuit(t *testing.T) {
+	t.Parallel()
+
+	hash := strings.Repeat("a", 64)
+	cases := [...]struct {
+		existing enqueue.Existing
+		name     string
+	}{
+		{
+			name: "dead with pending dlq intent",
+			existing: enqueue.Existing{
+				ID:             "aaaaaaaaaaaaaaaaaaaaaaaa",
+				RequestHash:    hash,
+				DispatchStatus: dispatch.StatusPending,
+				Queue:          domain.QueueDLQ,
+				Kind:           dispatch.IntentDLQ,
+				Status:         domain.StatusDead,
+				Generation:     2,
+			},
+		},
+		{
+			name: "running with pending initial dispatch",
+			existing: enqueue.Existing{
+				ID:             "aaaaaaaaaaaaaaaaaaaaaaaa",
+				RequestHash:    hash,
+				DispatchStatus: dispatch.StatusPending,
+				Queue:          domain.QueueJobs,
+				Kind:           dispatch.IntentEnqueue,
+				Status:         domain.StatusRunning,
+				Generation:     1,
+			},
+		},
+		{
+			name: "succeeded with pending dispatch",
+			existing: enqueue.Existing{
+				ID:             "aaaaaaaaaaaaaaaaaaaaaaaa",
+				RequestHash:    hash,
+				DispatchStatus: dispatch.StatusPending,
+				Queue:          domain.QueueJobs,
+				Kind:           dispatch.IntentEnqueue,
+				Status:         domain.StatusSucceeded,
+				Generation:     1,
+			},
+		},
+		{
+			name: "queued generation > 1 with pending dispatch",
+			existing: enqueue.Existing{
+				ID:             "aaaaaaaaaaaaaaaaaaaaaaaa",
+				RequestHash:    hash,
+				DispatchStatus: dispatch.StatusPending,
+				Queue:          domain.QueueJobs,
+				Kind:           dispatch.IntentEnqueue,
+				Status:         domain.StatusQueued,
+				Generation:     2,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pub := &recIntents{err: errors.New("broker down")}
+			svc := enqueue.NewService(&staticExistingStore{existing: tc.existing}, pub)
+
+			out, err := svc.Enqueue(t.Context(), rec("k1", hash, "https://example.invalid/h"))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !out.Accepted || out.ID != tc.existing.ID {
+				t.Fatalf("Enqueue() = %+v err=%v, want Accepted=true", out, err)
+			}
+
+			if pub.count() != 0 {
+				t.Fatalf("published %d intents, want 0", pub.count())
+			}
+		})
+	}
+}
+
+func TestEnqueueConcurrentDuplicateKeyATIDEM06(t *testing.T) {
+	t.Parallel()
+
+	st := persistmem.New(func() time.Time {
+		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	}, time.Second)
+	svc := enqueue.NewService(st, stubPub{})
+
+	const workers = 16
+
+	var wg sync.WaitGroup
+
+	results := make([]enqueue.Result, workers)
+	errs := make([]error, workers)
+	hash := strings.Repeat("c", 64)
+
+	for i := range workers {
+		wg.Go(func() {
+			results[i], errs[i] = svc.Enqueue(t.Context(), rec("concurrent-key", hash, "https://example.invalid/h"))
+		})
+	}
+
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("unexpected error: %v", errs[i])
+		}
+		if !results[i].Accepted || results[i].ID == "" || results[i].ID != results[0].ID {
+			t.Fatalf("worker %d res=%+v err=%v want id=%q", i, results[i], errs[i], results[0].ID)
+		}
 	}
 }

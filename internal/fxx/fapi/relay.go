@@ -65,17 +65,26 @@ func startHeldRelay(in relayLife) {
 	in.LC.Append(fx.Hook{OnStart: hooks.Start, OnStop: hooks.Stop})
 }
 
+func asPublisher[T any](holder *relayHolder) T {
+	var zero T
+	if holder == nil || holder.relay == nil {
+		return zero
+	}
+
+	pub, ok := any(holder.relay).(T)
+	if !ok {
+		return zero
+	}
+
+	return pub
+}
+
 func newEnqueue(in enqueueIn) *enqueue.Service {
 	if in.Store == nil {
 		return nil
 	}
 
-	var pub enqueue.Publisher
-	if in.Holder != nil && in.Holder.relay != nil {
-		pub = in.Holder.relay
-	}
-
-	return enqueue.NewService(in.Store, pub)
+	return enqueue.NewService(in.Store, asPublisher[enqueue.Publisher](in.Holder))
 }
 
 func newQuery(in queryIn) *query.Service {
@@ -91,10 +100,5 @@ func newReplay(in replayIn) *replay.Service {
 		return nil
 	}
 
-	var pub replay.Publisher
-	if in.Holder != nil && in.Holder.relay != nil {
-		pub = in.Holder.relay
-	}
-
-	return replay.NewService(in.Store, pub)
+	return replay.NewService(in.Store, asPublisher[replay.Publisher](in.Holder))
 }

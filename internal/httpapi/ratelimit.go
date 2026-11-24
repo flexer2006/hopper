@@ -10,36 +10,69 @@ import (
 )
 
 type limiter struct {
-	now                 func() time.Time
-	items               map[string]*bucket
-	mu                  sync.Mutex
-	rpm, burst, maxKeys int
+	shards []rateShard
+	now    func() time.Time
+
+	rpm, burst int
+}
+
+type rateShard struct {
+	root  bucket
+	items map[string]*bucket
+
+	cap int
+	mu  sync.Mutex
 }
 
 type bucket struct {
 	last, lastSeen time.Time
-	tokens         float64
+	key            string
+	prev, next     *bucket
+
+	tokens float64
 }
 
 const (
-	defaultRateRPM   = 100
-	defaultRateBurst = 20
-	rateMaxKeys      = 4096
-	rateIdleTTL      = 10 * time.Minute
-	secondsPerMinute = 60
+	defaultRateRPM     = 100
+	defaultRateBurst   = 20
+	rateMaxKeys        = 4096
+	rateShards         = 64
+	rateShardCap       = rateMaxKeys / rateShards
+	rateIdleTTL        = 10 * time.Minute
+	secondsPerMinute   = 60
+	ipv6RatePrefixBits = 64
+	fnvOffset32        = 2166136261
+	fnvPrime32         = 16777619
 )
 
 func newLimiter(rpm, burst int, now func() time.Time) *limiter {
-	lim := new(limiter{
-		now:     now,
-		items:   make(map[string]*bucket),
-		rpm:     rpm,
-		burst:   burst,
-		maxKeys: rateMaxKeys,
-		mu:      sync.Mutex{},
-	})
+	return newShardedLimiter(rpm, burst, rateShards, rateShardCap, now)
+}
 
-	return lim
+func newShardedLimiter(rpm, burst, shardCount, shardCap int, now func() time.Time) *limiter {
+	if shardCount < 1 {
+		shardCount = 1
+	}
+
+	if shardCap < 1 {
+		shardCap = 1
+	}
+
+	shards := make([]rateShard, shardCount)
+	for idx := range shards {
+		shard := &shards[idx]
+		shard.items = make(map[string]*bucket)
+		shard.cap = shardCap
+		shard.root.next = &shard.root
+		shard.root.prev = &shard.root
+	}
+
+	return new(limiter{
+		now:    now,
+		shards: shards,
+		rpm:    rpm,
+		burst:  burst,
+	})
 }
 
 func (h *Handler) rateLimit(next http.Handler) http.Handler {
@@ -56,20 +89,28 @@ func (h *Handler) rateLimit(next http.Handler) http.Handler {
 }
 
 func (rl *limiter) allow(key string) bool {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	shard := &rl.shards[shardIndex(key, len(rl.shards))]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
 	now := rl.now()
 
-	item, ok := rl.items[key]
-	if !ok {
-		rl.evict(now)
+	item, ok := shard.items[key]
+	if ok {
+		shard.moveToFront(item)
+	} else {
+		shard.evict(now)
 
-		item = new(bucket)
-		item.last = now
-		item.lastSeen = now
-		item.tokens = float64(rl.burst)
-		rl.items[key] = item
+		item = new(bucket{
+			prev:     nil,
+			next:     nil,
+			last:     now,
+			lastSeen: now,
+			key:      key,
+			tokens:   float64(rl.burst),
+		})
+		shard.items[key] = item
+		shard.pushFront(item)
 	}
 
 	elapsed := now.Sub(item.last).Seconds()
@@ -92,37 +133,55 @@ func (rl *limiter) allow(key string) bool {
 	return true
 }
 
-func (rl *limiter) evict(now time.Time) {
-	if len(rl.items) < rl.maxKeys {
+func (s *rateShard) evict(now time.Time) {
+	if len(s.items) < s.cap {
 		return
 	}
 
-	for key, item := range rl.items {
-		if now.Sub(item.lastSeen) >= rateIdleTTL {
-			delete(rl.items, key)
-		}
+	for s.root.prev != &s.root && now.Sub(s.root.prev.lastSeen) >= rateIdleTTL {
+		tail := s.root.prev
+		s.unlink(tail)
+		delete(s.items, tail.key)
 	}
 
-	if len(rl.items) < rl.maxKeys {
+	if len(s.items) >= s.cap && s.root.prev != &s.root {
+		tail := s.root.prev
+		s.unlink(tail)
+		delete(s.items, tail.key)
+	}
+}
+
+func (s *rateShard) pushFront(node *bucket) {
+	node.prev = &s.root
+	node.next = s.root.next
+	s.root.next.prev = node
+	s.root.next = node
+}
+
+func (s *rateShard) unlink(node *bucket) {
+	node.prev.next = node.next
+	node.next.prev = node.prev
+	node.prev = nil
+	node.next = nil
+}
+
+func (s *rateShard) moveToFront(node *bucket) {
+	if s.root.next == node {
 		return
 	}
 
-	var oldestKey string
+	s.unlink(node)
+	s.pushFront(node)
+}
 
-	var oldest time.Time
-
-	first := true
-	for key, item := range rl.items {
-		if first || item.lastSeen.Before(oldest) {
-			oldest = item.lastSeen
-			oldestKey = key
-			first = false
-		}
+func shardIndex(key string, count int) int {
+	var hash uint32 = fnvOffset32
+	for idx := range len(key) {
+		hash ^= uint32(key[idx])
+		hash *= fnvPrime32
 	}
 
-	if oldestKey != "" {
-		delete(rl.items, oldestKey)
-	}
+	return int(hash) % count
 }
 
 func clientIP(r *http.Request, hops int) string {
@@ -132,12 +191,28 @@ func clientIP(r *http.Request, hops int) string {
 		}
 	}
 
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
+	host := r.RemoteAddr
+
+	splitHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		host = splitHost
 	}
 
-	return host
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+
+	return normalizeRateKey(addr.WithZone(""))
+}
+
+func normalizeRateKey(addr netip.Addr) string {
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, ipv6RatePrefixBits).Masked().String()
+	}
+
+	return addr.String()
 }
 
 func xffHeader(header http.Header) string {
@@ -194,11 +269,14 @@ func xffHop(header string, hops int) string {
 		seen++
 		if seen == hops {
 			addr, err := netip.ParseAddr(seg)
-			if err != nil || addr.Zone() != "" {
+			if err != nil {
+				return ""
+			}
+			if addr.Zone() != "" {
 				return ""
 			}
 
-			return addr.Unmap().String()
+			return normalizeRateKey(addr)
 		}
 	}
 

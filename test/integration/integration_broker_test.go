@@ -20,17 +20,21 @@ func TestLiveATINT01TopologyPassiveInspect(t *testing.T) {
 
 	conn, err := broker.Open(cfg.AMQPURI)
 	if err != nil {
-		t.Fatal("amqp unreachable (backend is internal; run the host operator integration script in the hopper-api netns): " + redactError(err).Error())
+		t.Fatal(
+			"amqp unreachable (backend is internal; run the host operator integration script in the hopper-api netns): " + redactError(
+				err,
+			).Error(),
+		)
 	}
 
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	ch, err := conn.Channel()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	defer ch.Close()
+	defer func() { _ = ch.Close() }()
 
 	err = ch.ExchangeDeclarePassive(broker.ExchangeDelayDLX, "direct", true, false, false, false, nil)
 	if err != nil {
@@ -52,12 +56,7 @@ func TestLiveATINT01TopologyPassiveInspect(t *testing.T) {
 		t.Fatalf("dlq queue: %v", err)
 	}
 
-	delayQueues, err := broker.DelayQueues()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for _, name := range delayQueues {
+	for _, name := range domain.DelayQueues() {
 		_, qErr := ch.QueueDeclarePassive(name, true, false, false, false, nil)
 		if qErr != nil {
 			t.Fatalf("delay queue %s: %v", name, qErr)
@@ -73,11 +72,11 @@ func TestLiveATINT01TopologyPassiveInspect(t *testing.T) {
 func TestLiveATGHOST01MissingDocumentDLQ(t *testing.T) {
 	cfg := requireCompose(t)
 	conn, ch := openAMQP(t, cfg)
-	defer conn.Close()
-	defer ch.Close()
+	defer func() { _ = conn.Close() }()
+	defer func() { _ = ch.Close() }()
 
 	jobID := randomJobID(t)
-	pub := broker.PublisherFromChannel(ch, broker.DefaultConfirmTimeout)
+	pub := newChannelPublisher(ch)
 
 	err := pub.PublishJob(t.Context(), broker.QueueJobs, jobID)
 	if err != nil {
@@ -98,13 +97,13 @@ func TestLiveATGHOST01MissingDocumentDLQ(t *testing.T) {
 func TestLiveATMALF01MalformedDLQ(t *testing.T) {
 	cfg := requireCompose(t)
 	conn, ch := openAMQP(t, cfg)
-	defer conn.Close()
-	defer ch.Close()
+	defer func() { _ = conn.Close() }()
+	defer func() { _ = ch.Close() }()
 
 	raw := []byte(`{"job_id":"NOT-A-HEX-ID"}`)
 	sum := sha256.Sum256(raw)
 	want := hex.EncodeToString(sum[:])
-	pub := broker.PublisherFromChannel(ch, broker.DefaultConfirmTimeout)
+	pub := newChannelPublisher(ch)
 
 	err := pub.Publish(t.Context(), broker.QueueJobs, raw)
 	if err != nil {

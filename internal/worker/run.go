@@ -13,6 +13,10 @@ type Source interface {
 }
 
 func (w *Worker) Run(ctx context.Context, src Source) error {
+	if w == nil || src == nil {
+		return ErrUnconfigured
+	}
+
 	err := w.consume(ctx, src)
 	if err != nil {
 		return fmt.Errorf("worker consume: %w", err)
@@ -37,8 +41,17 @@ func (w *Worker) consume(ctx context.Context, src Source) error {
 
 		cancel()
 
-		if procErr != nil && ctx.Err() == nil {
-			w.log.Warn("process", zap.Error(procErr))
+		if procErr != nil {
+			if ctx.Err() == nil {
+				w.log.Warn("process", zap.Error(procErr))
+			}
+
+			if msg != nil {
+				nackErr := msg.Nack(true)
+				if nackErr != nil {
+					return fmt.Errorf("nack delivery: %w", nackErr)
+				}
+			}
 		}
 	}
 }

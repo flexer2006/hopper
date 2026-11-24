@@ -1,17 +1,19 @@
 package fapi //nolint:testpackage // unexported holders, checkers, and bind options
 
 import (
+	"context"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
+	"strings"
 	"testing"
 	"time"
 
-	amqp "github.com/rabbitmq/amqp091-go"
 	"go.uber.org/fx"
 
 	"github.com/flexer2006/hopper/internal/broker"
@@ -22,11 +24,13 @@ import (
 	"github.com/flexer2006/hopper/internal/platform"
 	"github.com/flexer2006/hopper/internal/query"
 	"github.com/flexer2006/hopper/internal/replay"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 type ports struct {
 	fx.In
 
+	Checks    []httpapi.Checker `group:"health"`
 	Jobs      dispatch.Jobs
 	Enqueue   enqueue.Store
 	Query     query.Store
@@ -36,11 +40,9 @@ type ports struct {
 	QrySvc    *query.Service
 	RplSvc    *replay.Service
 	Holder    *relayHolder
-	Checks    []httpapi.Checker `group:"health"`
 }
 
 const (
-	replicaMongoURI    = "mongodb://mongo:27017/?replicaSet=rs0"
 	standaloneMongoURI = "mongodb://mongo:27017"
 	validAMQPURI       = "amqp://rabbitmq:5672/"
 	loopbackAddr       = "127.0.0.1:0"
@@ -51,19 +53,12 @@ func writeConfig(t *testing.T, extra string) string {
 
 	path := filepath.Join(t.TempDir(), "hopper.yaml")
 
-	err := os.WriteFile(path, []byte(platform.MinimalYAML(platform.ValidToken())+extra), 0o600)
+	err := os.WriteFile(path, []byte(testutil.MinimalYAML(testutil.ValidToken())+extra), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	return path
-}
-
-func aliveResources() *brokerResources {
-	res := newBrokerResources()
-	res.set(&amqp.Connection{}, &amqp.Channel{})
-
-	return res
 }
 
 func checkNames(checks []httpapi.Checker) map[string]httpapi.Checker {
@@ -88,42 +83,18 @@ func assertAMQPCheckerUnavailable(t *testing.T, c httpapi.Checker) {
 	}
 }
 
-func TestMongoOptionsLeaseIsNotScanInterval(t *testing.T) {
-	t.Parallel()
-
-	cfg := new(platform.Config)
-	cfg.MongoURI = replicaMongoURI
-	cfg.MongoDatabase = "hopper"
-	cfg.MongoJobsCollection = "jobs"
-	cfg.LeaseScanInterval = 5 * time.Second
-
-	opts := mongoOptions(cfg)
-	if opts.Lease != platform.DefaultClaimLease {
-		t.Fatalf(
-			"Lease = %s, want claim TTL %s (not scan interval %s)",
-			opts.Lease,
-			platform.DefaultClaimLease,
-			cfg.LeaseScanInterval,
-		)
-	}
-
-	if opts.URI != replicaMongoURI || opts.Database != "hopper" || opts.Collection != "jobs" {
-		t.Fatalf("mongoOptions() = %+v", opts)
-	}
-}
-
 func TestBindPortsWithFakesStartStopTwice(t *testing.T) {
 	t.Setenv(platform.ConfigFileEnv, writeConfig(t, ""))
 	t.Setenv(platform.HTTPAddrEnv, loopbackAddr)
 
-	store := persist.NewMemory(nil, 0)
-	res := aliveResources()
+	store := new(persist.Store)
+	sess := broker.NewSession(broker.SessionConfig{URI: validAMQPURI})
 
 	var got ports
 
 	app := NewApp(
 		fx.NopLogger,
-		fx.Supply(store, res),
+		fx.Supply(store, sess),
 		bindPorts(),
 		fx.Populate(&got),
 	)
@@ -137,8 +108,8 @@ func TestBindPortsWithFakesStartStopTwice(t *testing.T) {
 		t.Fatalf("store ports not bound to the supplied *persist.Store: %+v", got)
 	}
 
-	if got.Publisher == nil || got.Publisher != res.pub {
-		t.Fatal("dispatch.Publisher must be the holder's lazy publisher")
+	if got.Publisher == nil || got.Publisher != sess.Publisher() {
+		t.Fatal("dispatch.Publisher must be the supervised session publisher")
 	}
 
 	if got.EnqSvc == nil || got.QrySvc == nil || got.RplSvc == nil {
@@ -154,15 +125,13 @@ func TestBindPortsWithFakesStartStopTwice(t *testing.T) {
 		t.Fatalf("health group = %v, want exactly mongo and amqp", byName)
 	}
 
-	if err = byName["amqp"].Check(t.Context()); err != nil {
-		t.Fatalf("amqp check with live handles = %v, want nil", err)
-	}
+	assertAMQPCheckerUnavailable(t, byName["amqp"])
 
 	if err = byName["mongo"].Check(t.Context()); !errors.Is(err, persist.ErrNotOpen) {
-		t.Fatalf("mongo check on memory store = %v, want ErrNotOpen (health must not lie)", err)
+		t.Fatalf("mongo check on unopened store = %v, want ErrNotOpen (health must not lie)", err)
 	}
 
-	err = platform.StartStopCycles(t.Context(), app, 2)
+	err = testutil.StartStopCycles(t.Context(), app, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,68 +160,32 @@ func TestProductionFailsFastOnStandaloneMongo(t *testing.T) {
 func TestAMQPCheckerReportsUnavailable(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name string
-		res  *brokerResources
-	}{
-		{name: "nil resources", res: nil},
-		{name: "never opened", res: newBrokerResources()},
-		{name: "conn only", res: func() *brokerResources {
-			res := newBrokerResources()
-			res.set(&amqp.Connection{}, nil)
-
-			return res
-		}()},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			assertAMQPCheckerUnavailable(t, amqpHealth(tc.res))
-		})
-	}
-
-	checker := &amqpChecker{resources: aliveResources()}
-	if err := checker.Check(t.Context()); err != nil {
-		t.Fatalf("Check() with conn + pub channel = %v, want nil", err)
-	}
+	assertAMQPCheckerUnavailable(t, (*amqpChecker)(nil))
+	assertAMQPCheckerUnavailable(t, amqpHealth(nil))
+	assertAMQPCheckerUnavailable(t, amqpHealth(broker.NewSession(broker.SessionConfig{URI: validAMQPURI})))
 }
 
-func TestLazyPublisherFollowsHolder(t *testing.T) {
+func TestSessionPublisherBeforeStartUnavailable(t *testing.T) {
 	t.Parallel()
 
-	res := newBrokerResources()
+	sess := broker.NewSession(broker.SessionConfig{URI: validAMQPURI})
 
-	err := res.pub.PublishJob(t.Context(), broker.QueueJobs, "aaaaaaaaaaaaaaaaaaaaaaaa")
+	err := sess.Publisher().PublishJob(t.Context(), broker.QueueJobs, "aaaaaaaaaaaaaaaaaaaaaaaa")
 	if !errors.Is(err, broker.ErrUnavailable) {
-		t.Fatalf("publish before OnStart err = %v, want ErrUnavailable", err)
-	}
-
-	pubCh := &amqp.Channel{}
-	res.set(&amqp.Connection{}, pubCh)
-
-	if res.channel() != pubCh {
-		t.Fatal("holder channel not visible to the lazy publisher")
-	}
-
-	conn, gotCh := res.release()
-	if conn == nil || gotCh != pubCh || res.channel() != nil {
-		t.Fatal("release() must hand back both handles and clear the holder")
-	}
-
-	if err = closeBroker(nil, nil); err != nil {
-		t.Fatalf("closeBroker(nil, nil) = %v", err)
+		t.Fatalf("publish before Start err = %v, want ErrUnavailable", err)
 	}
 }
 
-func TestMongoCheckerNilStoreReturnsErrNotOpen(t *testing.T) {
+func TestMongoCheckerNilReturnsErrNotOpen(t *testing.T) {
 	t.Parallel()
+
+	var nilChecker *mongoChecker
+	if err := nilChecker.Check(t.Context()); !errors.Is(err, persist.ErrNotOpen) {
+		t.Fatalf("nil checker Check() err = %v, want ErrNotOpen", err)
+	}
 
 	checker := &mongoChecker{}
-
-	err := checker.Check(t.Context())
-	if !errors.Is(err, persist.ErrNotOpen) {
+	if err := checker.Check(t.Context()); !errors.Is(err, persist.ErrNotOpen) {
 		t.Fatalf("Check() err = %v, want ErrNotOpen", err)
 	}
 }
@@ -267,28 +200,6 @@ func TestCheckerNamesMatchHealthRegistry(t *testing.T) {
 
 	if mongoC.Name() != "mongo" || amqpC.Name() != "amqp" {
 		t.Fatalf("names = %q %q, want mongo amqp", mongoC.Name(), amqpC.Name())
-	}
-}
-
-func TestBrokerResourcesHoldOnlyPublisherChannel(t *testing.T) {
-	t.Parallel()
-
-	channelType := reflect.TypeFor[*amqp.Channel]()
-	deliveriesType := reflect.TypeFor[<-chan amqp.Delivery]()
-	channels := 0
-
-	for field := range reflect.TypeFor[brokerResources]().Fields() {
-		if field.Type == deliveriesType {
-			t.Fatalf("API holder retains a deliveries channel via field %s", field.Name)
-		}
-
-		if field.Type == channelType {
-			channels++
-		}
-	}
-
-	if channels != 1 {
-		t.Fatalf("API holder has %d *amqp.Channel fields, want exactly the publisher channel", channels)
 	}
 }
 
@@ -309,7 +220,7 @@ func TestProductionSourceNeverConsumes(t *testing.T) {
 		}
 
 		switch sel.Sel.Name {
-		case "Consume", "PrepareWithPrefetch", "SetPrefetchCount", "Qos":
+		case "Consume", "PrepareWithPrefetch", "SetPrefetchCount", "Qos", "Deliveries", "CancelConsumer":
 			t.Errorf("%s: API graph must not touch consumer plumbing (%s)", fset.Position(sel.Pos()), sel.Sel.Name)
 		}
 
@@ -317,46 +228,98 @@ func TestProductionSourceNeverConsumes(t *testing.T) {
 	})
 }
 
-func TestOpenBrokerFillsRuntimeDefaultsAndGuardsNilConfig(t *testing.T) {
+func TestCheckHealthAddrAndURLMapping(t *testing.T) {
 	t.Parallel()
 
-	cfg := new(platform.Config)
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			http.NotFound(w, r)
 
-	app := fx.New(
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+
+	addr := strings.TrimPrefix(okSrv.URL, "http://")
+	if err := CheckHealthAddr(t.Context(), addr); err != nil {
+		t.Fatalf("CheckHealthAddr(200) = %v", err)
+	}
+
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+
+	failAddr := strings.TrimPrefix(failSrv.URL, "http://")
+	if err := CheckHealthAddr(t.Context(), failAddr); !errors.Is(err, errHealthStatus) {
+		t.Fatalf("CheckHealthAddr(503) = %v, want errHealthStatus", err)
+	}
+
+	for _, tc := range [...]struct {
+		in   string
+		want string
+	}{
+		{in: "", want: "http://127.0.0.1:9999/healthz"},
+		{in: ":9999", want: "http://127.0.0.1:9999/healthz"},
+		{in: "0.0.0.0:8080", want: "http://127.0.0.1:8080/healthz"},
+		{in: "[::]:9999", want: "http://[::1]:9999/healthz"},
+	} {
+		got, err := healthURLFromAddr(tc.in)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != tc.want {
+			t.Fatalf("healthURLFromAddr(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}
+
+func TestStopHeadroomPreservesRemainingHooks(t *testing.T) {
+	t.Setenv(platform.ConfigFileEnv, writeConfig(t, ""))
+	t.Setenv(platform.HTTPAddrEnv, loopbackAddr)
+	t.Setenv(platform.APIShutdownTimeoutEnv, "40ms")
+
+	var secondHookRan bool
+
+	app := NewApp(
 		fx.NopLogger,
-		fx.Supply(cfg),
-		fx.Provide(openBroker),
-		fx.Invoke(func(*brokerResources) {}),
+		fx.Invoke(func(lc fx.Lifecycle) {
+			lc.Append(fx.Hook{
+				OnStop: func(ctx context.Context) error {
+					secondHookRan = ctx.Err() == nil
+
+					return nil
+				},
+			})
+		}),
 	)
 	if err := app.Err(); err != nil {
-		t.Fatalf("fx.New(openBroker) err = %v", err)
+		t.Fatal(err)
 	}
 
-	if cfg.PublishConfirmTimeout != platform.DefaultPublishConfirmTimeout {
-		t.Fatalf(
-			"PublishConfirmTimeout = %s, want %s",
-			cfg.PublishConfirmTimeout,
-			platform.DefaultPublishConfirmTimeout,
-		)
+	if err := app.Start(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 
-	nilApp := fx.New(
-		fx.NopLogger,
-		fx.Provide(func(lc fx.Lifecycle) *brokerResources {
-			return openBroker(lc, nil)
-		}),
-		fx.Invoke(func(*brokerResources) {}),
-	)
+	if app.StopTimeout() != 40*time.Millisecond+apiStopHeadroom {
+		t.Fatalf("StopTimeout() = %s, want %s", app.StopTimeout(), 40*time.Millisecond+apiStopHeadroom)
+	}
 
-	err := nilApp.Start(t.Context())
-	if !errors.Is(err, platform.ErrConfig) {
-		t.Fatalf("openBroker(nil).Start err = %v, want ErrConfig", err)
+	stopCtx, cancel := context.WithTimeout(t.Context(), app.StopTimeout())
+	defer cancel()
+
+	if err := app.Stop(stopCtx); err != nil {
+		t.Fatal(err)
+	}
+
+	if !secondHookRan {
+		t.Fatal("remaining OnStop hook did not observe live stop context")
 	}
 
 	srv := newHTTPServer(t.Context(), loopbackAddr, nil)
 	if srv.BaseContext == nil || srv.BaseContext(nil) != t.Context() {
 		t.Fatal("newHTTPServer BaseContext did not preserve baseCtx")
 	}
-
-	startHTTP(httpIn{})
 }

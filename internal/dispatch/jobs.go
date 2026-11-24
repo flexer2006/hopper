@@ -7,8 +7,10 @@ import (
 )
 
 type Intent struct {
-	ID, Queue, Kind string
-	Generation      int
+	ID, Queue, Kind, Reason string
+	NotBefore               *time.Time
+
+	Generation, Cycle int
 }
 
 type Jobs interface {
@@ -23,6 +25,7 @@ type Jobs interface {
 
 type Publisher interface {
 	PublishJob(ctx context.Context, queue, jobID string) error
+	PublishKnownDLQ(ctx context.Context, jobID string, cycle int, reason string) error
 }
 
 const (
@@ -36,4 +39,5 @@ const (
 var (
 	ErrStaleGeneration = errors.New("stale dispatch generation")
 	ErrNotFound        = errors.New("dispatch intent not found")
+	ErrRetryNotDue     = errors.New("retry intent not yet due")
 )

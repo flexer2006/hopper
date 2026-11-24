@@ -1,52 +1,51 @@
 package fworker
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	"go.uber.org/fx"
+	"go.uber.org/zap"
 
 	"github.com/flexer2006/hopper/internal/broker"
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/dispatch"
-	"github.com/flexer2006/hopper/internal/fxx/fboot"
-	"github.com/flexer2006/hopper/internal/httpapi"
+	"github.com/flexer2006/hopper/internal/fxx"
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/platform"
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
-type brokerChannels struct {
-	pub, sub   *amqp.Channel
-	deliveries <-chan amqp.Delivery
-}
-
-type workerResources struct {
-	channels brokerChannels
-	mu       sync.RWMutex
-	conn     *amqp.Connection
-	pub      *broker.Publisher
-}
-
-type amqpSource struct{ resources *workerResources }
+type amqpSource struct{ session *broker.Session }
 
 type amqpDelivery struct{ delivery amqp.Delivery }
 
-type mongoChecker struct{ store *persist.Store }
+const (
+	healthSocketName   = "hopper-worker-health.sock"
+	healthProbeTimeout = 5 * time.Second
+	healthOKReply      = "ok"
+)
 
-type amqpChecker struct{ resources *workerResources }
+var (
+	errDeliveriesClosed = errors.New("amqp source: deliveries closed")
+	errHealthProbe      = errors.New("worker health check failed")
+)
 
-var errDeliveriesClosed = errors.New("amqp source: deliveries closed")
-
-func (s *amqpSource) Next(ctx context.Context) (worker.Delivery, error) { //nolint:ireturn // worker.Source contract.
-	if s == nil || s.resources == nil {
+func (s *amqpSource) Next(ctx context.Context) (worker.Delivery, error) {
+	if s == nil || s.session == nil {
 		return nil, fmt.Errorf("amqp source: %w", broker.ErrUnavailable)
 	}
 
-	deliveries := s.resources.next()
+	deliveries := s.session.Deliveries()
 	if deliveries == nil {
 		return nil, fmt.Errorf("amqp source: %w", broker.ErrUnavailable)
 	}
@@ -64,232 +63,239 @@ func (s *amqpSource) Next(ctx context.Context) (worker.Delivery, error) { //noli
 	}
 }
 
+func (s *amqpSource) CancelConsumer() error {
+	if s == nil || s.session == nil {
+		return nil
+	}
+
+	return s.session.CancelConsumer("")
+}
+
 func (d *amqpDelivery) Body() []byte { return d.delivery.Body }
 
 func (d *amqpDelivery) Ack() error { return broker.Ack(&d.delivery) }
 
-func Production() fx.Option { //nolint:ireturn // Fx composition contract.
+func (d *amqpDelivery) Nack(requeue bool) error {
+	if requeue {
+		return broker.NackRequeue(&d.delivery)
+	}
+
+	return broker.NackDrop(&d.delivery)
+}
+
+func Production() fx.Option {
 	return fx.Options(
-		fx.Invoke(fboot.RequireInfrastructure),
-		fx.Provide(openStore),
+		fx.Decorate(fxx.ValidateInfrastructure),
+		fx.Provide(fxx.OpenStore),
 		fx.Provide(openBroker),
 		bindPorts(),
+		fx.Invoke(startHealthProbe),
 	)
 }
 
-func bindPorts() fx.Option { //nolint:ireturn // Fx composition contract.
-	return fx.Options(
-		fx.Provide(func(store *persist.Store) deliver.Jobs { return store }),
-		fx.Provide(func(store *persist.Store) dispatch.Jobs { return store }),
-		fx.Provide(func(res *workerResources) *broker.Publisher { return res.pub }),
-		fx.Provide(func(res *workerResources) dispatch.Publisher { return res.pub }),
-		fx.Provide(func(res *workerResources) worker.Source {
-			return &amqpSource{resources: res}
-		}),
-		fx.Provide(fx.Annotate(mongoHealth, fx.ResultTags(`group:"health"`))),
-		fx.Provide(fx.Annotate(amqpHealth, fx.ResultTags(`group:"health"`))),
-	)
+func CheckHealth(ctx context.Context) error {
+	return CheckHealthSocket(ctx, healthSocketPath())
 }
 
-func mongoOptions(cfg *platform.Config) persist.Options {
-	if cfg == nil {
-		return persist.Options{
-			URI:        "",
-			Database:   "",
-			Collection: "",
-			Lease:      claimLease,
-		}
-	}
+func CheckHealthSocket(ctx context.Context, sockPath string) error {
+	probeCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
 
-	lease := claimLease
-	if cfg.ClaimLease > 0 {
-		lease = cfg.ClaimLease
-	}
+	var dialer net.Dialer
 
-	return persist.Options{
-		URI:        cfg.MongoURI,
-		Database:   cfg.MongoDatabase,
-		Collection: cfg.MongoJobsCollection,
-		Lease:      lease,
-	}
-}
-
-func openStore(lc fx.Lifecycle, cfg *platform.Config) *persist.Store {
-	store := new(persist.Store)
-
-	hooks := store.BindOpenClose(mongoOptions(cfg), persist.DefaultCloseTimeout)
-	lc.Append(fx.Hook{OnStart: hooks.Start, OnStop: hooks.Stop})
-
-	return store
-}
-
-func openBroker(lc fx.Lifecycle, cfg *platform.Config) *workerResources {
-	resources := newWorkerResources()
-
-	if cfg != nil {
-		cfg.FillRuntimeDefaults()
-
-		if cfg.PublishConfirmTimeout > 0 {
-			resources.pub = broker.LazyPublisher(resources.channel, cfg.PublishConfirmTimeout)
-		}
-	}
-
-	lc.Append(fx.Hook{
-		OnStart: func(context.Context) error {
-			if cfg == nil {
-				return fmt.Errorf("%w: missing config", platform.ErrConfig)
-			}
-
-			conn, err := broker.Open(cfg.AMQPURI)
-			if err != nil {
-				return fmt.Errorf("amqp open: %w", err)
-			}
-
-			channels, err := prepareBroker(conn, cfg.Prefetch, cfg.QueueJobs)
-			if err != nil {
-				return errors.Join(err, conn.Close())
-			}
-
-			resources.set(conn, channels)
-
-			return nil
-		},
-		OnStop: func(context.Context) error {
-			conn, channels := resources.release()
-
-			return closeBroker(conn, channels)
-		},
-	})
-
-	return resources
-}
-
-func newWorkerResources() *workerResources {
-	resources := new(workerResources)
-	resources.pub = broker.LazyPublisher(resources.channel, platform.DefaultPublishConfirmTimeout)
-
-	return resources
-}
-
-func prepareBroker(conn *amqp.Connection, prefetch int, queue string) (brokerChannels, error) {
-	if queue == "" {
-		queue = broker.QueueJobs
-	}
-
-	pubCh, err := conn.Channel()
+	conn, err := dialer.DialContext(probeCtx, "unix", sockPath)
 	if err != nil {
-		return brokerChannels{}, fmt.Errorf("amqp publisher channel: %w", err)
+		return fmt.Errorf("dial worker health: %w", err)
 	}
 
-	subCh, err := conn.Channel()
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	err = conn.SetDeadline(time.Now().Add(healthProbeTimeout))
 	if err != nil {
-		return brokerChannels{}, errors.Join(fmt.Errorf("amqp consumer channel: %w", err), pubCh.Close())
+		return fmt.Errorf("set worker health deadline: %w", err)
 	}
 
-	err = broker.PrepareWithPrefetch(pubCh, subCh, prefetch)
-	if err != nil {
-		return brokerChannels{}, errors.Join(fmt.Errorf("amqp prepare: %w", err), subCh.Close(), pubCh.Close())
+	line, readErr := bufio.NewReader(conn).ReadString('\n')
+	if readErr != nil {
+		return fmt.Errorf("read worker health: %w", readErr)
 	}
 
-	deliveries, err := subCh.Consume(queue, "", false, false, false, false, nil)
-	if err != nil {
-		return brokerChannels{}, errors.Join(fmt.Errorf("amqp consume: %w", err), subCh.Close(), pubCh.Close())
-	}
-
-	return brokerChannels{pub: pubCh, sub: subCh, deliveries: deliveries}, nil
-}
-
-func closeBroker(conn *amqp.Connection, channels brokerChannels) error {
-	var errs []error
-
-	if channels.sub != nil {
-		errs = append(errs, channels.sub.Close())
-	}
-
-	if channels.pub != nil {
-		errs = append(errs, channels.pub.Close())
-	}
-
-	if conn != nil {
-		errs = append(errs, conn.Close())
-	}
-
-	return errors.Join(errs...)
-}
-
-func (r *workerResources) set(conn *amqp.Connection, channels brokerChannels) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	r.conn = conn
-	r.channels = channels
-}
-
-func (r *workerResources) release() (*amqp.Connection, brokerChannels) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	var cleared brokerChannels
-
-	conn, channels := r.conn, r.channels
-	r.conn = nil
-	r.channels = cleared
-
-	return conn, channels
-}
-
-func (r *workerResources) channel() *amqp.Channel {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	return r.channels.pub
-}
-
-func (r *workerResources) next() <-chan amqp.Delivery {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	return r.channels.deliveries
-}
-
-func (r *workerResources) alive() bool {
-	if r == nil {
-		return false
-	}
-
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	return r.conn != nil && !r.conn.IsClosed() &&
-		r.channels.pub != nil && !r.channels.pub.IsClosed() &&
-		r.channels.sub != nil && !r.channels.sub.IsClosed() &&
-		r.channels.deliveries != nil
-}
-
-func (c *mongoChecker) Name() string { return "mongo" }
-
-func (c *mongoChecker) Check(ctx context.Context) error {
-	if c == nil || c.store == nil {
-		return persist.ErrNotOpen
-	}
-
-	return c.store.Ping(ctx)
-}
-
-func (c *amqpChecker) Name() string { return "amqp" }
-
-func (c *amqpChecker) Check(context.Context) error {
-	if c == nil || !c.resources.alive() {
-		return broker.ErrUnavailable
+	reply := strings.TrimSpace(line)
+	if reply != healthOKReply {
+		return fmt.Errorf("%w: %s", errHealthProbe, reply)
 	}
 
 	return nil
 }
 
-func mongoHealth(store *persist.Store) httpapi.Checker { //nolint:ireturn // health group contract.
-	return &mongoChecker{store: store}
+func bindPorts() fx.Option {
+	return fx.Options(
+		fx.Provide(func(store *persist.Store) deliver.Jobs { return store }),
+		fx.Provide(func(store *persist.Store) dispatch.Jobs { return store }),
+		fx.Provide(func(sess *broker.Session) *broker.Publisher { return sess.Publisher() }),
+		fx.Provide(func(sess *broker.Session) dispatch.Publisher { return sess.Publisher() }),
+		fx.Provide(func(sess *broker.Session) worker.Source {
+			return &amqpSource{session: sess}
+		}),
+	)
 }
 
-func amqpHealth(res *workerResources) httpapi.Checker { //nolint:ireturn // health group contract.
-	return &amqpChecker{resources: res}
+func openBroker(lc fx.Lifecycle, cfg *platform.Config, log *zap.Logger) *broker.Session {
+	return fxx.OpenBrokerSession(lc, cfg, log, fxx.BrokerOptions{
+		Consume:     true,
+		ConsumerTag: "hopper-" + workerID(cfg.WorkerID),
+	})
+}
+
+func healthSocketPath() string {
+	return filepath.Join(os.TempDir(), healthSocketName)
+}
+
+func startHealthProbe(lc fx.Lifecycle, store *persist.Store, sess *broker.Session, log *zap.Logger) {
+	bindHealthProbe(lc, healthSocketPath(), store, sess, log)
+}
+
+func bindHealthProbe(
+	lc fx.Lifecycle,
+	sockPath string,
+	store *persist.Store,
+	sess *broker.Session,
+	log *zap.Logger,
+) {
+	var (
+		ln        net.Listener
+		stopServe func(context.Context) error
+	)
+
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			rmErr := os.Remove(sockPath)
+			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return fmt.Errorf("remove stale health socket: %w", rmErr)
+			}
+
+			var listenCfg net.ListenConfig
+
+			opened, err := listenCfg.Listen(ctx, "unix", sockPath)
+			if err != nil {
+				return fmt.Errorf("listen worker health: %w", err)
+			}
+
+			ln = opened
+			stopServe = startProbeLoop(ctx, opened, store, sess, log)
+
+			return nil
+		},
+		OnStop: func(ctx context.Context) error {
+			var errs []error
+
+			if ln != nil {
+				active := ln
+				ln = nil
+
+				closeErr := active.Close()
+				if closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+					errs = append(errs, closeErr)
+				}
+			}
+
+			rmErr := os.Remove(sockPath)
+			if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				errs = append(errs, rmErr)
+			}
+
+			if stopServe != nil {
+				stopFn := stopServe
+				stopServe = nil
+
+				errs = append(errs, stopFn(ctx))
+			}
+
+			return errors.Join(errs...)
+		},
+	})
+}
+
+func startProbeLoop(
+	parent context.Context,
+	ln net.Listener,
+	store *persist.Store,
+	sess *broker.Session,
+	log *zap.Logger,
+) func(context.Context) error {
+	serveCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		serveHealthProbe(serveCtx, ln, store, sess, log)
+	})
+
+	return func(stopCtx context.Context) error {
+		cancel()
+
+		return fxx.WaitDone(stopCtx, &wg)
+	}
+}
+
+func serveHealthProbe(
+	ctx context.Context,
+	ln net.Listener,
+	store *persist.Store,
+	sess *broker.Session,
+	log *zap.Logger,
+) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) && log != nil {
+				log.Warn("worker health accept", zap.Error(err))
+			}
+
+			return
+		}
+
+		handleHealthConn(ctx, conn, store, sess, log)
+	}
+}
+
+func handleHealthConn(
+	parent context.Context,
+	conn net.Conn,
+	store *persist.Store,
+	sess *broker.Session,
+	log *zap.Logger,
+) {
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	err := conn.SetDeadline(time.Now().Add(healthProbeTimeout))
+	if err != nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(parent, healthProbeTimeout)
+	defer cancel()
+
+	reply := healthOKReply
+
+	depErr := checkDependencies(ctx, store, sess)
+	if depErr != nil {
+		reply = "unhealthy: " + depErr.Error()
+	}
+
+	_, writeErr := conn.Write([]byte(reply + "\n"))
+	if writeErr != nil && log != nil {
+		log.Debug("worker health write", zap.Error(writeErr))
+	}
+}
+
+func checkDependencies(ctx context.Context, store *persist.Store, sess *broker.Session) error {
+	return errors.Join(
+		fxx.CheckMongo(ctx, store),
+		fxx.CheckAMQP(sess),
+	)
 }

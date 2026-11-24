@@ -19,6 +19,7 @@ var (
 	ErrAlreadyOpen     = errors.New("mongodb store already open")
 	ErrStaleFence      = errors.New("stale fence token")
 	ErrStaleGeneration = dispatch.ErrStaleGeneration
+	ErrRetryNotDue     = dispatch.ErrRetryNotDue
 	ErrNotDue          = deliver.ErrNotDue
 	ErrLeaseHeld       = deliver.ErrLeaseHeld
 	ErrTerminal        = deliver.ErrTerminal

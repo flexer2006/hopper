@@ -1,11 +1,16 @@
 package persist
 
-import "time"
+import (
+	"fmt"
+	"time"
+
+	"github.com/flexer2006/hopper/internal/domain"
+)
 
 func CheckLeaseBudget(lease, httpTimeout, outcomeTimeout, confirmTimeout time.Duration) error {
-	need := httpTimeout + outcomeTimeout + confirmTimeout + leaseMargin
-	if lease < need {
-		return ErrLeaseBudget
+	err := domain.CheckLeaseBudget(lease, httpTimeout, outcomeTimeout, confirmTimeout)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrLeaseBudget, err)
 	}
 
 	return nil

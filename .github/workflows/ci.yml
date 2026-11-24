@@ -35,11 +35,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: mod-verify
+        run: go mod verify
+
       - name: fmt-check
         run: test -z "$(gofmt -l .)"
 
       - name: vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags=integration ./...
 
       - name: lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
@@ -47,11 +52,80 @@ jobs:
           version: v2.15.0
           args: --timeout=5m
 
-      - name: test-race
-        run: go test -race -coverprofile=coverage.out ./...
+      - name: arch-lint
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.2 check
 
-      - name: cover
-        run: go tool cover -func=coverage.out
+      - name: deadcode
+        run: |
+          out="$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 ./... | grep -v '^internal/testutil/' || true)"
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: test-race
+        run: |
+          set -o pipefail
+          go test -race -count=1 -shuffle=on -covermode=atomic -coverprofile=coverage.out ./... | tee test.out
+
+      - name: coverage-bars
+        run: |
+          go tool cover -func=coverage.out
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          with open("test.out", "r", encoding="utf-8") as fh:
+              text = fh.read()
+
+          pkg_cov = {}
+          for m in re.finditer(r"^ok\s+(\S+)\s+.*coverage:\s+([0-9.]+)%", text, re.M):
+              pkg_cov[m.group(1)] = float(m.group(2))
+
+          func_out = subprocess.check_output(["go", "tool", "cover", "-func=coverage.out"], text=True)
+          total_m = re.search(r"^total:\s+\(statements\)\s+([0-9.]+)%", func_out, re.M)
+          if not total_m:
+              sys.exit("missing total coverage line")
+          total = float(total_m.group(1))
+
+          mod = "github.com/flexer2006/hopper/"
+          bars = {
+              mod + "internal/domain": 100.0,
+              mod + "internal/persist": 80.0,
+              mod + "internal/enqueue": 80.0,
+              mod + "internal/query": 80.0,
+              mod + "internal/replay": 80.0,
+              mod + "internal/deliver": 80.0,
+              mod + "internal/dispatch": 80.0,
+              mod + "internal/httpapi": 80.0,
+              mod + "internal/broker": 80.0,
+              mod + "internal/egress": 80.0,
+              mod + "internal/platform": 80.0,
+              mod + "internal/worker": 70.0,
+          }
+
+          failed = False
+          for pkg, minimum in bars.items():
+              got = pkg_cov.get(pkg)
+              if got is None:
+                  print(f"FAIL: missing coverage for {pkg}")
+                  failed = True
+              elif got < minimum:
+                  print(f"FAIL: {pkg} coverage {got:.1f}% < {minimum:.1f}%")
+                  failed = True
+              else:
+                  print(f"OK: {pkg} coverage {got:.1f}% >= {minimum:.1f}%")
+
+          if total < 70.0:
+              print(f"FAIL: total coverage {total:.1f}% < 70.0%")
+              failed = True
+          else:
+              print(f"OK: total coverage {total:.1f}% >= 70.0%")
+
+          if failed:
+              sys.exit(1)
+          PY
 
       - name: cover-artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -62,8 +136,98 @@ jobs:
           retention-days: 14
 
       - name: govulncheck
-        continue-on-error: true
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        continue-on-error: ${{ github.event_name != 'pull_request' && github.ref != 'refs/heads/main' }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+      - name: docker-build
+        run: docker build -f deploy/go.Dockerfile .
+
+  integration:
+    name: integration
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    services:
+      rabbitmq:
+        image: rabbitmq:4.0.7-management-alpine@sha256:011e8d48c9d4e9e0bc94d709e2b1b68fccf51de6680bcda302566dff0465764f
+        env:
+          RABBITMQ_DEFAULT_USER: hopper
+          RABBITMQ_DEFAULT_PASS: ci_hopper_amqp_pass
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_port_connectivity"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: setup-go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: start-mongo-replicaset
+        run: |
+          docker run -d --name hopper-ci-mongo -p 27017:27017 \
+            mongo:7.0.43@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca \
+            mongod --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do
+            if docker exec hopper-ci-mongo mongosh --quiet --eval "
+              try {
+                const h = db.hello();
+                if (!h.setName) {
+                  rs.initiate({_id: 'rs0', members: [{_id: 0, host: '127.0.0.1:27017'}]});
+                  quit(1);
+                }
+                quit(h.isWritablePrimary ? 0 : 1);
+              } catch (e) {
+                rs.initiate({_id: 'rs0', members: [{_id: 0, host: '127.0.0.1:27017'}]});
+                quit(1);
+              }
+            "; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "mongo replica set did not become primary" >&2
+          exit 1
+
+      - name: start-hopper-and-run-integration
+        run: |
+          cleanup() {
+            kill "${API_PID:-}" "${WORKER_PID:-}" 2>/dev/null || true
+            rm -f deploy/hopper.yaml /tmp/hopper-ci
+            docker rm -f hopper-ci-mongo 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          cp deploy/hopper.example.yaml deploy/hopper.yaml
+          sed -i \
+            -e 's|REPLACE_ME.32byte-min_Token~Example!|ci_ephemeral_token_0123456789abcdef012345|' \
+            -e 's|mongodb://hopper:REPLACE_ME.Mongo-Pass~Example!@mongo:27017/hopper?replicaSet=rs0&authSource=hopper|mongodb://127.0.0.1:27017/hopper?replicaSet=rs0\&directConnection=true|' \
+            -e 's|amqp://hopper:REPLACE_ME.Amqp-Pass~Example!@rabbitmq:5672/|amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/|' \
+            -e 's|http_addr: ":9999"|http_addr: ":8080"|' \
+            deploy/hopper.yaml
+
+          go build -o /tmp/hopper-ci ./cmd/hopper
+          HOPPER_CONFIG_FILE=deploy/hopper.yaml /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &
+          API_PID=$!
+          HOPPER_CONFIG_FILE=deploy/hopper.yaml /tmp/hopper-ci worker >/tmp/hopper-worker.log 2>&1 &
+          WORKER_PID=$!
+
+          for i in $(seq 1 30); do
+            if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"; then
+              break
+            fi
+            sleep 1
+          done
+
+          go test -tags=integration -race -p=1 -parallel=2 -count=1 ./...
 
   bench:
     name: bench

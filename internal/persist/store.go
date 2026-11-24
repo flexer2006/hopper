@@ -58,27 +58,6 @@ var (
 	_ replay.Store  = (*Store)(nil)
 )
 
-func NewMemory(now func() time.Time, lease time.Duration) *Store {
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
-
-	if lease <= 0 {
-		lease = defaultLease
-	}
-
-	store := new(Store{
-		coll:     newMem(now),
-		client:   nil,
-		now:      now,
-		newFence: randomFence,
-		lease:    lease,
-	})
-
-	return store
-}
-
-//nolint:gocritic // hugeParam: enqueue.Store
 func (s *Store) Insert(ctx context.Context, rec enqueue.Record) error {
 	doc, err := insertDoc(rec, s.now().UTC())
 	if err != nil {
@@ -103,7 +82,7 @@ func (s *Store) Get(ctx context.Context, id string) (query.Job, error) {
 		return query.Job{}, err
 	}
 
-	return doc.queryJob(), nil
+	return doc.queryJob()
 }
 
 func (s *Store) Claim(ctx context.Context, in deliver.ClaimIn) (deliver.ClaimOut, error) {
@@ -129,16 +108,22 @@ func (s *Store) Claim(ctx context.Context, in deliver.ClaimIn) (deliver.ClaimOut
 	return s.claimAfterMiss(ctx, in, fence)
 }
 
-//nolint:gocritic // hugeParam: deliver.Jobs
-func (s *Store) CommitOutcome(ctx context.Context, in deliver.OutcomeIn) error {
+func (s *Store) CommitOutcome(ctx context.Context, in deliver.OutcomeIn) (dispatch.Intent, error) {
 	err := validateOutcome(in)
 	if err != nil {
-		return err
+		return dispatch.Intent{}, err
 	}
 
-	_, err = s.coll.outcome(ctx, in)
+	doc, err := s.coll.outcome(ctx, in)
+	if err != nil {
+		return dispatch.Intent{}, err
+	}
 
-	return err
+	if in.Status == domain.StatusSucceeded {
+		return dispatch.Intent{}, nil
+	}
+
+	return doc.intent(), nil
 }
 
 func (s *Store) MarkPublished(ctx context.Context, id string, generation int) error {
@@ -231,10 +216,29 @@ func (s *Store) Close(ctx context.Context) error {
 	return nil
 }
 
+func capClaimOut(intent *dispatch.Intent) deliver.ClaimOut {
+	return deliver.ClaimOut{
+		Payload:     nil,
+		PayloadErr:  nil,
+		CapIntent:   intent,
+		Attempts:    nil,
+		Target:      "",
+		FenceToken:  "",
+		ID:          "",
+		Status:      "",
+		Cycle:       0,
+		Attempt:     0,
+		MaxAttempts: 0,
+		Generation:  0,
+	}
+}
+
 func (s *Store) claimAfterMiss(ctx context.Context, in deliver.ClaimIn, fence string) (deliver.ClaimOut, error) {
-	_, err := s.coll.capDead(ctx, in.ID)
+	doc, err := s.coll.capDead(ctx, in.ID)
 	if err == nil {
-		return deliver.ClaimOut{}, domain.ErrDeliveryCap
+		intent := doc.intent()
+
+		return capClaimOut(&intent), domain.ErrDeliveryCap
 	}
 
 	if !errors.Is(err, ErrNotFound) {
@@ -246,13 +250,24 @@ func (s *Store) claimAfterMiss(ctx context.Context, in deliver.ClaimIn, fence st
 		return deliver.ClaimOut{}, skip
 	}
 
-	doc, err := s.coll.claimDue(ctx, in.ID, in.WorkerID, fence, s.lease)
+	doc, err = s.coll.claimDue(ctx, in.ID, in.WorkerID, fence, s.lease)
 	if err == nil {
 		return runningClaim(&doc), nil
 	}
 
 	if !errors.Is(err, ErrNotFound) {
 		return deliver.ClaimOut{}, err
+	}
+
+	capDoc, capErr := s.coll.capDead(ctx, in.ID)
+	if capErr == nil {
+		intent := capDoc.intent()
+
+		return capClaimOut(&intent), domain.ErrDeliveryCap
+	}
+
+	if !errors.Is(capErr, ErrNotFound) {
+		return deliver.ClaimOut{}, capErr
 	}
 
 	return deliver.ClaimOut{}, s.coll.skipReason(ctx, in.ID)
@@ -270,7 +285,6 @@ func validateClaim(in deliver.ClaimIn) error {
 	return nil
 }
 
-//nolint:gocritic // hugeParam: deliver.OutcomeIn
 func validateOutcome(in deliver.OutcomeIn) error {
 	if in.ID == "" || in.FenceToken == "" {
 		return ErrStaleFence
@@ -285,8 +299,12 @@ func validateOutcome(in deliver.OutcomeIn) error {
 }
 
 func runningClaim(doc *jobDoc) deliver.ClaimOut {
+	payload, err := payloadJSON(doc.Payload)
+
 	out := deliver.ClaimOut{
-		Payload:     payloadJSON(doc.Payload),
+		Payload:     payload,
+		PayloadErr:  err,
+		CapIntent:   nil,
 		Attempts:    domainAttemptRows(doc.Attempts),
 		Target:      doc.Target,
 		FenceToken:  doc.FenceToken,
@@ -295,6 +313,7 @@ func runningClaim(doc *jobDoc) deliver.ClaimOut {
 		Cycle:       doc.Cycle,
 		Attempt:     doc.AttemptsDone + 1,
 		MaxAttempts: doc.MaxAttempts,
+		Generation:  doc.Dispatch.Generation,
 	}
 
 	return out

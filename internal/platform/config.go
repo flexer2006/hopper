@@ -108,7 +108,6 @@ const (
 	DefaultRateLimitRPM          = 100
 	DefaultRateLimitBurst        = 20
 	DefaultReplayMax             = 20
-	leaseBudgetMargin            = 5 * time.Second // FR-46; keep equal to persist.leaseMargin
 )
 
 func Load() (Config, error) {
@@ -142,6 +141,8 @@ func LoadFile(path string) (Config, error) {
 		return Config{}, applyErr
 	}
 
+	cfg.FillRuntimeDefaults()
+
 	valErr := cfg.validate()
 	if valErr != nil {
 		return Config{}, valErr
@@ -159,7 +160,7 @@ func (cfg *Config) ValidateInfrastructure() error {
 }
 
 func (cfg *Config) AttemptBudget() time.Duration {
-	return cfg.HTTPTimeout + cfg.MongoOutcomeTimeout + cfg.PublishConfirmTimeout + leaseBudgetMargin
+	return cfg.HTTPTimeout + cfg.MongoOutcomeTimeout + cfg.PublishConfirmTimeout + domain.LeaseMargin
 }
 
 func APIStopTimeout(cfg *Config) time.Duration { return cfg.APIShutdownTimeout }

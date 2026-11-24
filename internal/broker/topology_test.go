@@ -111,10 +111,7 @@ func TestDeclareClassicDurableTTLAndDLRK(t *testing.T) {
 		t.Fatalf("Declare: %v", err)
 	}
 
-	names, err := broker.AllQueueNames()
-	if err != nil {
-		t.Fatalf("AllQueueNames: %v", err)
-	}
+	names := allQueueNames()
 
 	wantExchanges := 1 + len(names)
 	if len(fake.exchanges) != wantExchanges {
@@ -162,10 +159,7 @@ func TestDeclareClassicDurableTTLAndDLRK(t *testing.T) {
 		t.Fatalf("dlq queue args = %v", dlq.args)
 	}
 
-	delays, err := broker.DelayQueues()
-	if err != nil {
-		t.Fatalf("DelayQueues: %v", err)
-	}
+	delays := domain.DelayQueues()
 
 	wantTTL := map[string]int32{
 		"jobs.delay.1s":  1000,
@@ -252,9 +246,9 @@ func TestPrepareConfirmDeclarePrefetch1(t *testing.T) {
 
 	fake := &fakeTopo{}
 
-	err := broker.Prepare(fake, fake)
+	err := broker.PrepareWithPrefetch(fake, fake, broker.PrefetchCount)
 	if err != nil {
-		t.Fatalf("Prepare: %v", err)
+		t.Fatalf("PrepareWithPrefetch: %v", err)
 	}
 
 	if !fake.confirmed || !fake.confirmWait {
@@ -269,41 +263,28 @@ func TestPrepareConfirmDeclarePrefetch1(t *testing.T) {
 func TestPrepareErrorPaths(t *testing.T) {
 	t.Parallel()
 
-	t.Run("confirm", func(t *testing.T) {
-		t.Parallel()
+	cases := [...]struct {
+		name string
+		make func(err error) *fakeTopo
+	}{
+		{name: "confirm", make: func(err error) *fakeTopo { return &fakeTopo{confirmErr: err} }},
+		{name: "exchange", make: func(err error) *fakeTopo { return &fakeTopo{exchangeErr: err} }},
+		{name: "qos", make: func(err error) *fakeTopo { return &fakeTopo{qosErr: err} }},
+	}
 
-		want := errors.New("confirm")
-		fake := &fakeTopo{confirmErr: want}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		err := broker.Prepare(fake, fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
-	})
+			want := errors.New(tc.name)
+			fake := tc.make(want)
 
-	t.Run("exchange", func(t *testing.T) {
-		t.Parallel()
-
-		want := errors.New("exchange")
-		fake := &fakeTopo{exchangeErr: want}
-
-		err := broker.Prepare(fake, fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
-	})
-
-	t.Run("qos", func(t *testing.T) {
-		t.Parallel()
-
-		want := errors.New("qos")
-		fake := &fakeTopo{qosErr: want}
-
-		err := broker.Prepare(fake, fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
-	})
+			err := broker.PrepareWithPrefetch(fake, fake, broker.PrefetchCount)
+			if !errors.Is(err, want) {
+				t.Fatalf("err = %v", err)
+			}
+		})
+	}
 }
 
 func TestSetPrefetchCountAndConfiguredPrepare(t *testing.T) {
@@ -324,7 +305,7 @@ func TestSetPrefetchCountAndConfiguredPrepare(t *testing.T) {
 	t.Run("rejects zero and negative", func(t *testing.T) {
 		t.Parallel()
 
-		for _, count := range []int{0, -1} {
+		for _, count := range [...]int{0, -1} {
 			fake := &fakeTopo{}
 			if err := broker.SetPrefetchCount(fake, count); err == nil {
 				t.Fatalf("SetPrefetchCount(%d): expected error", count)
@@ -381,10 +362,7 @@ func TestPreparePublisherConfirmDeclareNoQos(t *testing.T) {
 		t.Fatalf("confirm.select noWait=false required, got confirmed=%v wait=%v", fake.confirmed, fake.confirmWait)
 	}
 
-	names, err := broker.AllQueueNames()
-	if err != nil {
-		t.Fatalf("AllQueueNames: %v", err)
-	}
+	names := allQueueNames()
 
 	if len(fake.queues) != len(names) || len(fake.exchanges) != 1+len(names) {
 		t.Fatalf(
@@ -401,62 +379,61 @@ func TestPreparePublisherConfirmDeclareNoQos(t *testing.T) {
 	}
 }
 
-func TestPreparePublisherErrorPaths(t *testing.T) {
+func TestDeclareAndPublisherErrorPaths(t *testing.T) {
 	t.Parallel()
 
-	t.Run("confirm", func(t *testing.T) {
-		t.Parallel()
+	cases := [...]struct {
+		name      string
+		make      func(err error) *fakeTopo
+		run       func(*fakeTopo) error
+		checkExch bool
+	}{
+		{
+			name:      "publisher confirm",
+			make:      func(err error) *fakeTopo { return &fakeTopo{confirmErr: err} },
+			run:       func(f *fakeTopo) error { return broker.PreparePublisher(f) },
+			checkExch: true,
+		},
+		{
+			name: "publisher exchange",
+			make: func(err error) *fakeTopo { return &fakeTopo{exchangeErr: err} },
+			run:  func(f *fakeTopo) error { return broker.PreparePublisher(f) },
+		},
+		{
+			name: "declare queue",
+			make: func(err error) *fakeTopo { return &fakeTopo{queueErr: err} },
+			run:  func(f *fakeTopo) error { return broker.Declare(f) },
+		},
+		{
+			name: "declare bind",
+			make: func(err error) *fakeTopo { return &fakeTopo{bindErr: err} },
+			run:  func(f *fakeTopo) error { return broker.Declare(f) },
+		},
+	}
 
-		want := errors.New("confirm")
-		fake := &fakeTopo{confirmErr: want}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		err := broker.PreparePublisher(fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
+			want := errors.New(tc.name)
+			fake := tc.make(want)
 
-		if len(fake.exchanges) != 0 {
-			t.Fatal("declare must not run when confirm.select fails")
-		}
-	})
+			err := tc.run(fake)
+			if !errors.Is(err, want) {
+				t.Fatalf("err = %v", err)
+			}
 
-	t.Run("exchange", func(t *testing.T) {
-		t.Parallel()
-
-		want := errors.New("exchange")
-		fake := &fakeTopo{exchangeErr: want}
-
-		err := broker.PreparePublisher(fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
-	})
+			if tc.checkExch && len(fake.exchanges) != 0 {
+				t.Fatal("declare must not run when confirm.select fails")
+			}
+		})
+	}
 }
 
-func TestDeclareQueueAndBindErrors(t *testing.T) {
-	t.Parallel()
+func allQueueNames() []string {
+	delays := domain.DelayQueues()
+	out := make([]string, 0, 2+len(delays))
+	out = append(out, broker.QueueJobs, domain.QueueDLQ)
 
-	t.Run("queue", func(t *testing.T) {
-		t.Parallel()
-
-		want := errors.New("queue")
-		fake := &fakeTopo{queueErr: want}
-
-		err := broker.Declare(fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
-	})
-
-	t.Run("bind", func(t *testing.T) {
-		t.Parallel()
-
-		want := errors.New("bind")
-		fake := &fakeTopo{bindErr: want}
-
-		err := broker.Declare(fake)
-		if !errors.Is(err, want) {
-			t.Fatalf("err = %v", err)
-		}
-	})
+	return append(out, delays...)
 }

@@ -58,10 +58,13 @@ func (s *Service) Replay(ctx context.Context, rec Request) (Result, error) {
 	}
 
 	pubErr := s.pub.Publish(ctx, dispatch.Intent{
+		NotBefore:  nil,
 		ID:         out.ID,
 		Queue:      domain.QueueJobs,
 		Kind:       dispatch.IntentEnqueue,
+		Reason:     "",
 		Generation: out.Generation,
+		Cycle:      0,
 	})
 	if pubErr != nil {
 		out.Accepted = false

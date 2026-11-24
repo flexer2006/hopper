@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"fmt"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -16,29 +18,46 @@ import (
 	"github.com/flexer2006/hopper/internal/query"
 )
 
+type DispatchDoc struct {
+	CreatedAt   time.Time  `bson:"created_at"`
+	Intent      string     `bson:"intent"`
+	Queue       string     `bson:"queue"`
+	Status      string     `bson:"status"`
+	PublishedAt *time.Time `bson:"published_at,omitempty"`
+	NotBefore   *time.Time `bson:"not_before,omitempty"`
+	Generation  int        `bson:"generation"`
+	Cycle       int        `bson:"cycle,omitempty"`
+	Attempt     int        `bson:"attempt,omitempty"`
+}
+
+type JobBase struct {
+	Dispatch       DispatchDoc `bson:"dispatch"`
+	CreatedAt      time.Time   `bson:"created_at"`
+	UpdatedAt      time.Time   `bson:"updated_at"`
+	ID             string      `bson:"_id"` //nolint:tagliatelle // Mongo document primary key
+	Type           string      `bson:"type"`
+	Target         string      `bson:"target"`
+	Status         string      `bson:"status"`
+	ProducerKey    string      `bson:"producer_idempotency_key"`
+	RequestHash    string      `bson:"request_hash"`
+	FenceToken     string      `bson:"fence_token,omitempty"`
+	ClaimedBy      string      `bson:"claimed_by,omitempty"`
+	NotBefore      *time.Time  `bson:"not_before,omitempty"`
+	ClaimExpiresAt *time.Time  `bson:"claim_expires_at,omitempty"`
+	Cycle          int         `bson:"cycle"`
+	AttemptsDone   int         `bson:"attempts_done"`
+	DeliveryStarts int         `bson:"delivery_starts"`
+	MaxAttempts    int         `bson:"max_attempts"`
+	ReplayCount    int         `bson:"replay_count"`
+}
+
 type jobDoc struct {
-	Dispatch        dispatchDoc   `bson:"dispatch"`
+	JobBase `bson:",inline"`
+
+	Payload         bson.RawValue `bson:"payload"`
 	Attempts        []attemptDoc  `bson:"attempts"`
-	DispatchHistory []dispatchDoc `bson:"dispatch_history,omitempty"`
+	DispatchHistory []DispatchDoc `bson:"dispatch_history,omitempty"`
 	ReplayHistory   []replayDoc   `bson:"replay_history,omitempty"`
-	Payload         bson.Raw      `bson:"payload"`
-	CreatedAt       time.Time     `bson:"created_at"`
-	UpdatedAt       time.Time     `bson:"updated_at"`
-	ID              string        `bson:"_id"` //nolint:tagliatelle // Mongo document primary key
-	Type            string        `bson:"type"`
-	Target          string        `bson:"target"`
-	Status          string        `bson:"status"`
-	ProducerKey     string        `bson:"producer_idempotency_key"`
-	RequestHash     string        `bson:"request_hash"`
-	FenceToken      string        `bson:"fence_token,omitempty"`
-	ClaimedBy       string        `bson:"claimed_by,omitempty"`
-	NotBefore       *time.Time    `bson:"not_before,omitempty"`
-	ClaimExpiresAt  *time.Time    `bson:"claim_expires_at,omitempty"`
-	Cycle           int           `bson:"cycle"`
-	AttemptsDone    int           `bson:"attempts_done"`
-	DeliveryStarts  int           `bson:"delivery_starts"`
-	MaxAttempts     int           `bson:"max_attempts"`
-	ReplayCount     int           `bson:"replay_count"`
 }
 
 type attemptDoc struct {
@@ -52,17 +71,7 @@ type attemptDoc struct {
 	StatusCode   int       `bson:"status_code,omitempty"`
 }
 
-type dispatchDoc struct {
-	CreatedAt   time.Time  `bson:"created_at"`
-	Intent      string     `bson:"intent"`
-	Queue       string     `bson:"queue"`
-	Status      string     `bson:"status"`
-	PublishedAt *time.Time `bson:"published_at,omitempty"`
-	NotBefore   *time.Time `bson:"not_before,omitempty"`
-	Generation  int        `bson:"generation"`
-	Cycle       int        `bson:"cycle,omitempty"`
-	Attempt     int        `bson:"attempt,omitempty"`
-}
+type dispatchDoc = DispatchDoc
 
 type replayDoc struct {
 	At        time.Time `bson:"at"`
@@ -71,21 +80,20 @@ type replayDoc struct {
 	ToCycle   int       `bson:"to_cycle"`
 }
 
-func payloadRaw(data []byte) (bson.Raw, error) {
-	if len(data) == 0 {
-		data = []byte("{}")
-	}
+type PreparedInsert struct {
+	Base    JobBase
+	Payload []byte
+}
 
-	if len(data) > maxPayloadBytes {
-		return nil, ErrTooLarge
-	}
+const dlqReasonExhausted = "attempts_exhausted"
 
+func validateJSONObject(data []byte) ([]byte, error) {
 	trim := bytes.TrimSpace(data)
 	if len(trim) == 0 || trim[0] != '{' || !utf8.Valid(trim) {
 		return nil, ErrPayload
 	}
 
-	var val any
+	var val jsontext.Value
 
 	err := jsonv2.Unmarshal(
 		trim,
@@ -98,26 +106,32 @@ func payloadRaw(data []byte) (bson.Raw, error) {
 		return nil, ErrPayload
 	}
 
-	encoded, err := bson.Marshal(val)
-	if err != nil {
-		return nil, ErrPayload
-	}
-
-	return encoded, nil
+	return bytes.Clone(trim), nil
 }
 
-//nolint:gocritic // hugeParam: matches enqueue.Record
-func insertDoc(rec enqueue.Record, now time.Time) (jobDoc, error) {
-	if !validHex(rec.ID, hexIDLen) {
-		return jobDoc{}, ErrInvalidID
+func ValidatePayload(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		data = []byte("{}")
 	}
 
-	if !validHex(rec.RequestHash, hexHashLen) {
-		return jobDoc{}, ErrInvalidHash
+	if len(data) > maxPayloadBytes {
+		return nil, ErrTooLarge
+	}
+
+	return validateJSONObject(data)
+}
+
+func PrepareInsert(rec enqueue.Record, now time.Time) (PreparedInsert, error) {
+	if !domain.ValidHex(rec.ID, domain.JobIDHexLen) {
+		return PreparedInsert{}, ErrInvalidID
+	}
+
+	if !domain.ValidHex(rec.RequestHash, domain.HashHexLen) {
+		return PreparedInsert{}, ErrInvalidHash
 	}
 
 	if rec.ProducerKey == "" || len(rec.ProducerKey) > maxProducerKey {
-		return jobDoc{}, ErrInvalidKey
+		return PreparedInsert{}, ErrInvalidKey
 	}
 
 	job, err := domain.NewJob(domain.NewParams{
@@ -127,47 +141,76 @@ func insertDoc(rec enqueue.Record, now time.Time) (jobDoc, error) {
 		MaxAttempts: rec.MaxAttempts,
 	})
 	if err != nil {
+		return PreparedInsert{}, err
+	}
+
+	payload, payloadErr := ValidatePayload(rec.Payload)
+	if payloadErr != nil {
+		return PreparedInsert{}, payloadErr
+	}
+
+	return PreparedInsert{
+		Payload: payload,
+		Base: JobBase{
+			Dispatch: DispatchDoc{
+				CreatedAt:   now,
+				PublishedAt: nil,
+				NotBefore:   nil,
+				Intent:      dispatch.IntentEnqueue,
+				Queue:       domain.QueueJobs,
+				Status:      dispatch.StatusPending,
+				Generation:  firstGeneration,
+				Cycle:       job.Cycle,
+				Attempt:     0,
+			},
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			NotBefore:      nil,
+			ClaimExpiresAt: nil,
+			ID:             job.ID,
+			Type:           string(job.Type),
+			Target:         job.Target,
+			Status:         string(job.Status),
+			ProducerKey:    rec.ProducerKey,
+			RequestHash:    rec.RequestHash,
+			FenceToken:     "",
+			ClaimedBy:      "",
+			Cycle:          job.Cycle,
+			AttemptsDone:   job.AttemptsDone,
+			DeliveryStarts: job.DeliveryStarts,
+			MaxAttempts:    job.MaxAttempts,
+			ReplayCount:    job.ReplayCount,
+		},
+	}, nil
+}
+
+func marshalPayloadRaw(trimmed []byte) (bson.RawValue, error) {
+	rawType, rawBytes, err := bson.MarshalValue(bson.Binary{
+		Subtype: bson.TypeBinaryGeneric,
+		Data:    trimmed,
+	})
+	if err != nil {
+		return bson.RawValue{}, ErrPayload
+	}
+
+	return bson.RawValue{Type: rawType, Value: rawBytes}, nil
+}
+
+func insertDoc(rec enqueue.Record, now time.Time) (jobDoc, error) {
+	prep, err := PrepareInsert(rec, now)
+	if err != nil {
 		return jobDoc{}, err
 	}
 
-	raw, rawErr := payloadRaw(rec.Payload)
-	if rawErr != nil {
-		return jobDoc{}, rawErr
+	payload, err := marshalPayloadRaw(prep.Payload)
+	if err != nil {
+		return jobDoc{}, err
 	}
 
 	return jobDoc{
-		Attempts:        []attemptDoc{},
-		DispatchHistory: nil,
-		ReplayHistory:   nil,
-		Payload:         raw,
-		Dispatch: dispatchDoc{
-			CreatedAt:   now,
-			PublishedAt: nil,
-			NotBefore:   nil,
-			Intent:      dispatch.IntentEnqueue,
-			Queue:       domain.QueueJobs,
-			Status:      dispatch.StatusPending,
-			Generation:  firstGeneration,
-			Cycle:       job.Cycle,
-			Attempt:     0,
-		},
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		NotBefore:      nil,
-		ClaimExpiresAt: nil,
-		ID:             job.ID,
-		Type:           string(job.Type),
-		Target:         job.Target,
-		Status:         string(job.Status),
-		ProducerKey:    rec.ProducerKey,
-		RequestHash:    rec.RequestHash,
-		FenceToken:     "",
-		ClaimedBy:      "",
-		Cycle:          job.Cycle,
-		AttemptsDone:   job.AttemptsDone,
-		DeliveryStarts: job.DeliveryStarts,
-		MaxAttempts:    job.MaxAttempts,
-		ReplayCount:    job.ReplayCount,
+		JobBase:  prep.Base,
+		Payload:  payload,
+		Attempts: []attemptDoc{},
 	}, nil
 }
 
@@ -178,26 +221,58 @@ func (d *jobDoc) existing() enqueue.Existing {
 		DispatchStatus: d.Dispatch.Status,
 		Queue:          d.Dispatch.Queue,
 		Kind:           d.Dispatch.Intent,
+		Status:         domain.Status(d.Status),
 		Generation:     d.Dispatch.Generation,
 	}
 }
 
 func (d *jobDoc) intent() dispatch.Intent {
 	return dispatch.Intent{
+		NotBefore:  d.Dispatch.NotBefore,
 		ID:         d.ID,
 		Queue:      d.Dispatch.Queue,
 		Kind:       d.Dispatch.Intent,
+		Reason:     d.dlqReason(),
 		Generation: d.Dispatch.Generation,
+		Cycle:      d.Cycle,
 	}
 }
 
-func (d *jobDoc) queryJob() query.Job {
+func (d *jobDoc) dlqReason() string {
+	if d.Dispatch.Intent != dispatch.IntentDLQ {
+		return ""
+	}
+
+	for _, att := range slices.Backward(d.Attempts) {
+		if att.Cycle != d.Cycle {
+			continue
+		}
+
+		switch domain.FailureClass(att.FailureClass) {
+		case domain.ClassTerminalHTTP:
+			return string(domain.ClassTerminalHTTP)
+		case domain.ClassNonRetryableLocal:
+			return string(domain.ClassNonRetryableLocal)
+		default:
+			return dlqReasonExhausted
+		}
+	}
+
+	return dlqReasonExhausted
+}
+
+func (d *jobDoc) queryJob() (query.Job, error) {
+	payload, err := payloadJSON(d.Payload)
+	if err != nil {
+		return query.Job{}, err
+	}
+
 	job := d.querySummary()
-	job.Payload = payloadJSON(d.Payload)
+	job.Payload = payload
 	job.Attempts = queryAttempts(d.Attempts)
 	job.ReplayHistory = queryReplays(d.ReplayHistory)
 
-	return job
+	return job, nil
 }
 
 func (d *jobDoc) querySummary() query.Job {
@@ -218,24 +293,40 @@ func (d *jobDoc) querySummary() query.Job {
 	}
 }
 
-func payloadJSON(raw bson.Raw) json.RawMessage {
-	if len(raw) == 0 {
-		return json.RawMessage("{}")
+func payloadJSON(raw bson.RawValue) (json.RawMessage, error) {
+	switch raw.Type {
+	case bson.TypeBinary:
+		_, data, ok := raw.BinaryOK()
+		if !ok {
+			return nil, ErrPayload
+		}
+
+		return validateJSONObject(data)
+
+	case bson.TypeString:
+		str, ok := raw.StringValueOK()
+		if !ok {
+			return nil, ErrPayload
+		}
+
+		return validateJSONObject([]byte(str))
+
+	case bson.TypeEmbeddedDocument:
+		doc, ok := raw.DocumentOK()
+		if !ok {
+			return nil, ErrPayload
+		}
+
+		ext, err := bson.MarshalExtJSON(doc, false, false)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrPayload, err)
+		}
+
+		return validateJSONObject(ext)
+
+	default:
+		return nil, ErrPayload
 	}
-
-	var val map[string]any
-
-	err := bson.Unmarshal(raw, &val)
-	if err != nil {
-		return json.RawMessage("{}")
-	}
-
-	encoded, err := json.Marshal(val)
-	if err != nil {
-		return json.RawMessage("{}")
-	}
-
-	return encoded
 }
 
 func queryAttempts(rows []attemptDoc) []query.Attempt {

@@ -13,7 +13,7 @@ type Attempt struct {
 	Cycle, Number, DurationMS, StatusCode int
 }
 
-const maxErrorRunes = 1024
+const MaxErrorRunes = 1024
 
 func (a *Attempt) Validate() error {
 	if a == nil {
@@ -44,12 +44,16 @@ func (a *Attempt) validateForAppend() error {
 	return nil
 }
 
-func truncateRunes(s string, maxRunes int) string {
-	if len(s) <= maxRunes || utf8.RuneCountInString(s) <= maxRunes {
-		return s
+func TruncateRunes(text string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
 	}
 
-	runes := []rune(s)
+	if len(text) <= maxRunes || utf8.RuneCountInString(text) <= maxRunes {
+		return text
+	}
+
+	runes := []rune(text)
 
 	return string(runes[:maxRunes])
 }

@@ -14,37 +14,33 @@ import (
 	"github.com/flexer2006/hopper/internal/testutil"
 )
 
-func TestLiveATOPS01WorkerSIGTERM(t *testing.T) {
+func TestLiveATOPSSIGTERM(t *testing.T) {
 	requireDisruptive(t)
 	_ = requireCompose(t)
 
-	elapsed := composeStopStart(t, "worker", 40)
-	if elapsed > 40*time.Second {
-		t.Fatalf("worker stop took %s, want ≤40s (NFR-01 + grace)", elapsed)
+	cases := [...]struct {
+		service    string
+		stopSec    int
+		maxElapsed time.Duration
+	}{
+		{service: "worker", stopSec: 40, maxElapsed: 40 * time.Second},
+		{service: "api", stopSec: 20, maxElapsed: 25 * time.Second},
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
+	for _, tc := range cases {
+		t.Run(tc.service, func(t *testing.T) {
+			elapsed := composeStopStart(t, tc.service, tc.stopSec)
+			if elapsed > tc.maxElapsed {
+				t.Fatalf("%s stop took %s, want <=%s", tc.service, elapsed, tc.maxElapsed)
+			}
 
-	if !pollHealthz(ctx) {
-		t.Fatal("healthz down after worker start")
-	}
-}
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
 
-func TestLiveATOPS02APISIGTERM(t *testing.T) {
-	requireDisruptive(t)
-	_ = requireCompose(t)
-
-	elapsed := composeStopStart(t, "api", 20)
-	if elapsed > 25*time.Second {
-		t.Fatalf("api stop took %s, want ≤25s (OPS-06 + grace)", elapsed)
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-
-	if !pollHealthz(ctx) {
-		t.Fatal("healthz down after api start")
+			if !pollHealthz(ctx) {
+				t.Fatalf("healthz down after %s start", tc.service)
+			}
+		})
 	}
 }
 

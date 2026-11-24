@@ -85,53 +85,6 @@ func NewJob(params NewParams) (*Job, error) {
 
 func (j *Job) AttemptNumber() int { return j.AttemptsDone + 1 }
 
-func (j *Job) DeliveryStartsCap() int { return j.MaxAttempts + DeliveryStartsSlack }
-
-func (j *Job) Claim() error {
-	if j.Status != StatusQueued {
-		return fmt.Errorf("%w: claim from %s", ErrIllegalTransition, j.Status)
-	}
-
-	if j.DeliveryStarts >= j.DeliveryStartsCap() {
-		j.Status = StatusDead
-
-		return ErrDeliveryCap
-	}
-
-	j.Status = StatusRunning
-	j.DeliveryStarts++
-
-	return nil
-}
-
-func (j *Job) ReleaseLease() error {
-	if j.Status != StatusRunning {
-		return fmt.Errorf("%w: release from %s", ErrIllegalTransition, j.Status)
-	}
-
-	j.Status = StatusQueued
-
-	return nil
-}
-
-func (j *Job) Replay() error {
-	if j.Status != StatusDead {
-		return ErrReplayNotDead
-	}
-
-	if j.ReplayCount >= ReplayCap {
-		return ErrReplayCap
-	}
-
-	j.Cycle++
-	j.AttemptsDone = 0
-	j.DeliveryStarts = 0
-	j.ReplayCount++
-	j.Status = StatusQueued
-
-	return nil
-}
-
 func (j *Job) AssertHTTPAllowed() error {
 	switch j.Status {
 	case StatusRunning:

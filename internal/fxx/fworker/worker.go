@@ -2,10 +2,10 @@ package fworker
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"os"
 	"sync"
-	"time"
+	"sync/atomic"
 
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -13,141 +13,118 @@ import (
 	"github.com/flexer2006/hopper/internal/broker"
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/egress"
-	"github.com/flexer2006/hopper/internal/persist"
+	"github.com/flexer2006/hopper/internal/fxx"
 	"github.com/flexer2006/hopper/internal/platform"
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
-type auxDLQ struct{ pub *broker.Publisher }
+type consumerCanceler interface {
+	CancelConsumer() error
+}
 
 type workerLife struct {
 	fx.In
 
-	Jobs       deliver.Jobs `optional:"true"`
-	Client     deliver.HTTP `optional:"true"`
+	Jobs       deliver.Jobs
+	Client     deliver.HTTP
 	LC         fx.Lifecycle
 	Shutdowner fx.Shutdowner
-	Source     worker.Source `optional:"true"`
+	Source     worker.Source
 	Log        *zap.Logger
 	Holder     *relayHolder
 	Cfg        *platform.Config
 	Pub        *broker.Publisher `optional:"true"`
 }
 
-const (
-	claimLease     = 30 * time.Second
-	httpTimeout    = 10 * time.Second
-	outcomeTimeout = 5 * time.Second
-	confirmTimeout = 5 * time.Second
-	attemptBudget  = 25 * time.Second
-)
-
-func newHTTP(cfg *platform.Config) deliver.HTTP { //nolint:ireturn // fx provides the consumer-owned HTTP port
-	timeout := httpTimeout
-	maxBody := int64(platform.DefaultMaxResponseBytes)
-
-	if cfg != nil {
-		if cfg.HTTPTimeout > 0 {
-			timeout = cfg.HTTPTimeout
-		}
-
-		if cfg.MaxResponseBytes > 0 {
-			maxBody = int64(cfg.MaxResponseBytes)
-		}
-	}
-
-	return egress.NewWithLimits(timeout, maxBody)
+func newHTTP(cfg *platform.Config) deliver.HTTP {
+	return egress.NewWithLimits(cfg.HTTPTimeout, int64(cfg.MaxResponseBytes))
 }
 
-func (a *auxDLQ) Publish(ctx context.Context, body []byte) error {
-	if a == nil || a.pub == nil {
-		return worker.ErrAuxiliary
-	}
-
-	return a.pub.PublishDLQ(ctx, body)
-}
-
-func startWorker(in workerLife) error { //nolint:gocritic // hugeParam: fx.In composition
-	lease, httpWait, outcomeWait, confirmWait := claimLease, httpTimeout, outcomeTimeout, confirmTimeout
-	budget := attemptBudget
-	id := workerID("")
-
-	if in.Cfg != nil {
-		in.Cfg.FillRuntimeDefaults()
-		lease = in.Cfg.ClaimLease
-		httpWait = in.Cfg.HTTPTimeout
-		outcomeWait = in.Cfg.MongoOutcomeTimeout
-		confirmWait = in.Cfg.PublishConfirmTimeout
-		budget = in.Cfg.AttemptBudget()
-		id = workerID(in.Cfg.WorkerID)
-	}
-
-	err := persist.CheckLeaseBudget(lease, httpWait, outcomeWait, confirmWait)
-	if err != nil {
-		return fmt.Errorf("fr-46 lease budget: %w", err)
-	}
-
-	if in.Jobs == nil || in.Source == nil || in.Client == nil || in.Log == nil {
-		return nil
-	}
-
+func startWorker(in workerLife) {
 	var aux worker.AuxiliaryDLQ
-
 	if in.Pub != nil {
-		dlq := new(auxDLQ)
-		dlq.pub = in.Pub
-		aux = dlq
+		aux = in.Pub
 	}
 
-	var relay worker.Relayer
+	var pub deliver.OutboxPublisher
 	if in.Holder != nil && in.Holder.relay != nil {
-		relay = in.Holder.relay
+		pub = in.Holder.relay
 	}
 
-	cfg := new(worker.Config)
-	cfg.WorkerID = id
-	cfg.AttemptBudget = budget
-
-	if in.Cfg != nil {
-		cfg.OutcomeTimeout = in.Cfg.MongoOutcomeTimeout
+	cfg := worker.Config{
+		Now:            nil,
+		ParseEnqueue:   broker.ParseEnqueue,
+		WorkerID:       workerID(in.Cfg.WorkerID),
+		AttemptBudget:  in.Cfg.AttemptBudget(),
+		OutcomeTimeout: in.Cfg.MongoOutcomeTimeout,
+		ConfirmTimeout: in.Cfg.PublishConfirmTimeout,
 	}
 
-	loop := worker.New(in.Jobs, in.Client, aux, relay, in.Log, *cfg)
+	loop := worker.New(in.Jobs, in.Client, pub, aux, in.Log, cfg)
 
 	var (
-		stop context.CancelFunc
-		wg   sync.WaitGroup
+		stopping atomic.Bool
+		stopLoop func(context.Context) error
 	)
 
 	in.LC.Append(fx.Hook{
 		OnStart: func(ctx context.Context) error {
-			//nolint:gosec // G118: cancel is stored in stop and invoked from OnStop.
-			runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-			stop = cancel
-
-			wg.Go(func() {
-				runErr := loop.Run(runCtx, in.Source)
-
-				if runErr != nil && runCtx.Err() == nil {
-					failFastConsume(in.Log, in.Shutdowner, runErr)
-				}
-			})
+			stopLoop = runWorkerLoop(ctx, loop, in.Source, in.Log, in.Shutdowner, &stopping)
 
 			return nil
 		},
 		OnStop: func(ctx context.Context) error {
-			if stop != nil {
-				stopFn := stop
-				stop = nil
+			stopping.Store(true)
 
-				stopFn()
+			var cancelErr error
+			if canceler, ok := in.Source.(consumerCanceler); ok {
+				cancelErr = canceler.CancelConsumer()
 			}
 
-			return waitDone(ctx, &wg)
+			var stopErr error
+
+			if stopLoop != nil {
+				stopFn := stopLoop
+				stopLoop = nil
+
+				drainCtx, cancel := context.WithTimeout(
+					context.WithoutCancel(ctx),
+					in.Cfg.WorkerShutdownTimeout,
+				)
+				defer cancel()
+
+				stopErr = stopFn(drainCtx)
+			}
+
+			return errors.Join(cancelErr, stopErr)
 		},
 	})
+}
 
-	return nil
+func runWorkerLoop(
+	parent context.Context,
+	loop *worker.Worker,
+	src worker.Source,
+	log *zap.Logger,
+	shutdowner fx.Shutdowner,
+	stopping *atomic.Bool,
+) func(context.Context) error {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(parent))
+
+	var wg sync.WaitGroup
+
+	wg.Go(func() {
+		runErr := loop.Run(runCtx, src)
+		if runErr != nil && runCtx.Err() == nil && !stopping.Load() {
+			failFastConsume(log, shutdowner, runErr)
+		}
+	})
+
+	return func(stopCtx context.Context) error {
+		cancel()
+
+		return fxx.WaitDone(stopCtx, &wg)
+	}
 }
 
 func failFastConsume(log *zap.Logger, shutdowner fx.Shutdowner, runErr error) {
@@ -169,7 +146,10 @@ func workerID(configured string) string {
 	name := configured
 	if name == "" {
 		host, err := os.Hostname()
-		if err != nil || host == "" {
+		if err != nil {
+			return "worker"
+		}
+		if host == "" {
 			return "worker"
 		}
 
@@ -181,21 +161,4 @@ func workerID(configured string) string {
 	}
 
 	return name
-}
-
-func waitDone(ctx context.Context, wg *sync.WaitGroup) error {
-	done := make(chan struct{})
-
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return nil
-
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }

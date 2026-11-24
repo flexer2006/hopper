@@ -8,16 +8,18 @@ const (
 	RoutingKeyJobs        = QueueJobs
 	PrefetchCount         = 1
 	DefaultConfirmTimeout = 5 * time.Second
-	hexIDLen              = 24
-	hexHashLen            = 64
+	defaultInitialBackoff = 200 * time.Millisecond
+	defaultMaxBackoff     = 10 * time.Second
+	backoffFactor         = 2
+	returnBufferSize      = 16
+	defaultConsumerTag    = "hopper-consumer"
 	msPerSecond           = 1000
-	classicDelayCount     = 7
-	delayBucketProbe      = 8
 	prefetchSizeBytes     = 0
 	publishMandatory      = true
 	publishImmediate      = false
 	ackMultiple           = false
-	nackRequeue           = false
+	nackDrop              = false
+	nackRequeue           = true
 	argDLX                = "x-dead-letter-exchange"
 	argDLRK               = "x-dead-letter-routing-key"
 	contentTypeJSON       = "application/json"
@@ -29,22 +31,6 @@ const (
 	reasonNonRetryable    = "non_retryable_local"
 	reasonOperatorManual  = "operator_manual"
 )
-
-func validHex(value string, length int) bool {
-	if len(value) != length {
-		return false
-	}
-
-	for i := range length {
-		char := value[i]
-
-		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
-			return false
-		}
-	}
-
-	return true
-}
 
 func knownDLQReason(reason string) bool {
 	switch reason {

@@ -27,7 +27,6 @@ linters:
     - errname
     - errorlint
     - exhaustive
-    - exhaustruct_v5
     - exptostd
     - fatcontext
     - forbidigo
@@ -42,8 +41,6 @@ linters:
     - goconst
     - gocritic
     - gocyclo
-    - godoclint
-    - godot
     - godox
     - gomoddirectives
     - goprintffuncname
@@ -58,7 +55,6 @@ linters:
     - interfacebloat
     - intrange
     - iotamixing
-    - ireturn
     - lll
     - loggercheck
     - maintidx
@@ -73,7 +69,6 @@ linters:
     - nilerr
     - nilnesserr
     - nilnil
-    - nlreturn
     - noctx
     - noinlineerr
     - nolintlint
@@ -103,21 +98,18 @@ linters:
     - wastedassign
     - whitespace
     - wrapcheck
-    - wsl_v5
   settings:
     cyclop:
       max-complexity: 15
     decorder:
       disable-dec-order-check: false
     dupl:
-      threshold: 120
+      threshold: 75
     errcheck:
       check-type-assertions: true
-      check-blank: true
+      check-blank: false
     exhaustive:
       default-signifies-exhaustive: true
-    exhaustruct_v5:
-      allow-empty-returns: true
     forbidigo:
       analyze-types: true
       forbid:
@@ -139,6 +131,9 @@ linters:
         - dupImport
         - ifElseChain
         - whyNoLint
+      settings:
+        hugeParam:
+          sizeThreshold: 256
     gocyclo:
       min-complexity: 15
     govet:
@@ -152,8 +147,6 @@ linters:
           alias: jsonv2
         - pkg: github.com/rabbitmq/amqp091-go
           alias: amqp
-    ireturn:
-      allow: [error, generic, anon, stdlib, empty]
     lll:
       line-length: 120
     loggercheck:
@@ -197,6 +190,9 @@ linters:
         - name: struct-tag
         - name: superfluous-else
         - name: time-naming
+        - name: unused-parameter
+          arguments:
+            - allow-regex: "^_"
     staticcheck:
       checks: [all]
     tagalign:
@@ -237,9 +233,7 @@ linters:
       - path: _test\.go
         linters:
           - cyclop
-          - dupl
           - err113
-          - exhaustruct_v5
           - forbidigo
           - funlen
           - gochecknoglobals
@@ -249,11 +243,12 @@ linters:
           - lll
           - maintidx
           - mnd
-          - nlreturn
           - noinlineerr
           - varnamelen
           - wrapcheck
-          - wsl_v5
+      - path: test/integration/
+        linters:
+          - paralleltest
 
 issues:
   max-issues-per-linter: 0

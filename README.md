@@ -12,7 +12,7 @@ Delivery is at-least-once. If the worker dies after a 2xx from the target and be
 
 ## Run
 
-Copy [`deploy/hopper.example.yaml`](deploy/hopper.example.yaml) to gitignored `deploy/hopper.yaml`. Set `api_token` (at least 32 bytes). AMQP credentials must match [`deploy/rabbitmq-definitions.json`](deploy/rabbitmq-definitions.json).
+Copy [`deploy/hopper.example.yaml`](deploy/hopper.example.yaml) to gitignored `deploy/hopper.yaml`. Set `api_token` (at least 32 bytes) and matching MongoDB/AMQP credentials. [`deploy/rabbitmq-definitions.example.json`](deploy/rabbitmq-definitions.example.json) templates the broker user (`hopper` without `management` tags or `guest`). Supply the Compose bootstrap credentials via environment variables (`HOPPER_MONGO_ROOT_PASSWORD`, `HOPPER_MONGO_PASSWORD`, `HOPPER_MONGO_KEYFILE`, `HOPPER_AMQP_PASSWORD`):
 
 ```bash
 docker compose -f deploy/compose.yaml up -d
@@ -22,7 +22,7 @@ Listen address: `http://127.0.0.1:8080` (nginx in front of the API). `GET /healt
 
 ### Host process
 
-`HOPPER_CONFIG_FILE` is required. The example YAML uses Compose hostnames `mongo` and `rabbitmq`. From the host, use `127.0.0.1:27017` and `127.0.0.1:5672`.
+`HOPPER_CONFIG_FILE` is required. The example YAML uses Compose hostnames `mongo` and `rabbitmq`. For local execution against a MongoDB replica set and RabbitMQ, point `deploy/hopper.yaml` to the reachable MongoDB and AMQP endpoints:
 
 ```bash
 go build -o hopper ./cmd/hopper
@@ -58,7 +58,7 @@ Content-Type: application/json
 
 Outbound `Idempotency-Key` is `hopper/{job_id}/{cycle}/{attempt}`.
 
-Full contract: [`docs/api/openapi.yaml`](docs/api/openapi.yaml).
+Full contract: [`api/openapi.yaml`](api/openapi.yaml).
 
 ## Flow
 

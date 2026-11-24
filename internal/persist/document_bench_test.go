@@ -1,4 +1,4 @@
-package persist //nolint:testpackage // payloadRaw, payloadJSON, insertDoc
+package persist //nolint:testpackage // marshalPayloadRaw, payloadJSON, insertDoc
 
 import (
 	"fmt"
@@ -18,7 +18,11 @@ func BenchmarkPayloadRaw512(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(raw)))
 	for b.Loop() {
-		_, err := payloadRaw(raw)
+		trimmed, err := ValidatePayload(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, err = marshalPayloadRaw(trimmed)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -26,16 +30,24 @@ func BenchmarkPayloadRaw512(b *testing.B) {
 }
 
 func BenchmarkPayloadJSON512(b *testing.B) {
-	encoded, err := payloadRaw(benchJSONObject(sizeB))
+	trimmed, err := ValidatePayload(benchJSONObject(sizeB))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	encoded, err := marshalPayloadRaw(trimmed)
 	if err != nil {
 		b.Fatal(err)
 	}
 
 	b.ReportAllocs()
 	for b.Loop() {
-		out := payloadJSON(encoded)
+		out, jsonErr := payloadJSON(encoded)
+		if jsonErr != nil {
+			b.Fatalf("unexpected error: %v", jsonErr)
+		}
 		if len(out) == 0 {
-			b.Fatal("empty payload json")
+			b.Fatalf("payloadJSON err=%v len=%d", jsonErr, len(out))
 		}
 	}
 }
@@ -52,7 +64,7 @@ func BenchmarkInsertDoc512(b *testing.B) {
 		_, err := insertDoc(enqueue.Record{
 			Payload:     payload,
 			ID:          fmt.Sprintf("%024x", i),
-			Target:      "https://example.invalid/hop16",
+			Target:      "https://example.invalid/webhook",
 			ProducerKey: fmt.Sprintf("k-%d", i),
 			RequestHash: fmt.Sprintf("%064x", i),
 			Type:        domain.TypeHTTPPost,

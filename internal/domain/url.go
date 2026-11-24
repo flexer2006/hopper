@@ -2,7 +2,9 @@ package domain
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -12,6 +14,7 @@ const (
 
 	schemeHTTP  = "http"
 	schemeHTTPS = "https"
+	portBits    = 16
 )
 
 func ParseTarget(raw string) (*url.URL, error) {
@@ -45,11 +48,44 @@ func ParseTarget(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: opaque", ErrInvalidTarget)
 	}
 
-	if parsed.Host == "" {
+	if parsed.Host == "" || strings.HasSuffix(parsed.Host, ":") {
 		return nil, fmt.Errorf("%w: host", ErrInvalidTarget)
 	}
 
+	hostErr := validateHostPort(parsed)
+	if hostErr != nil {
+		return nil, hostErr
+	}
+
 	return parsed, nil
+}
+
+func validateHostPort(parsed *url.URL) error {
+	hostname := parsed.Hostname()
+	if hostname == "" {
+		return fmt.Errorf("%w: host", ErrInvalidTarget)
+	}
+
+	ip, ipErr := netip.ParseAddr(hostname)
+	if ipErr == nil && ip.Zone() != "" {
+		return fmt.Errorf("%w: zone", ErrInvalidTarget)
+	}
+
+	if strings.Contains(hostname, "%") {
+		return fmt.Errorf("%w: zone", ErrInvalidTarget)
+	}
+
+	if port := parsed.Port(); port != "" {
+		num, portErr := strconv.ParseUint(port, 10, portBits)
+		if portErr != nil {
+			return fmt.Errorf("%w: port", ErrInvalidTarget)
+		}
+		if num == 0 {
+			return fmt.Errorf("%w: port", ErrInvalidTarget)
+		}
+	}
+
+	return nil
 }
 
 func ValidateTarget(raw string) error {

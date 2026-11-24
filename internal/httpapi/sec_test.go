@@ -19,26 +19,25 @@ import (
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/httpapi"
-	"github.com/flexer2006/hopper/internal/platform"
 	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 const (
-	canaryPayload = "CANARY_HOP15_PAYLOAD_9f3a"
-	canaryAuth    = "CANARY_HOP15_MARKER_7c2exxxxxxxxxxxxxxxx"
+	canaryPayload = "CANARY_SECRET_PAYLOAD_9f3a"
+	canaryAuth    = "CANARY_SECRET_MARKER_7c2exxxxxxxxxxxxxxxx"
 )
 
 func TestV1ReadsRequireAuthATSEC01(t *testing.T) {
 	t.Parallel()
 
 	fx := newFixture(t)
-	paths := []struct {
+	paths := [...]struct {
 		method string
 		path   string
 	}{
-		{http.MethodGet, "/v1/jobs"},
-		{http.MethodGet, "/v1/jobs/aaaaaaaaaaaaaaaaaaaaaaaa"},
-		{http.MethodPost, "/v1/jobs/aaaaaaaaaaaaaaaaaaaaaaaa/replay"},
+		{method: http.MethodGet, path: "/v1/jobs"},
+		{method: http.MethodGet, path: "/v1/jobs/aaaaaaaaaaaaaaaaaaaaaaaa"},
+		{method: http.MethodPost, path: "/v1/jobs/aaaaaaaaaaaaaaaaaaaaaaaa/replay"},
 	}
 
 	for _, tc := range paths {
@@ -74,7 +73,7 @@ func TestHealthzOmitsSecretsATSEC24(t *testing.T) {
 	}
 
 	if len(body) != 2 {
-		t.Fatalf("health keys = %v, want status+checks", keysOf(body))
+		t.Fatalf("health keys = %v, want status+checks", testutil.MapKeys(body))
 	}
 
 	if body["status"] != "ok" {
@@ -87,8 +86,8 @@ func TestHealthzOmitsSecretsATSEC24(t *testing.T) {
 	}
 
 	blob := string(raw)
-	for _, leak := range []string{
-		platform.ValidToken(),
+	for _, leak := range [...]string{
+		testutil.ValidToken(),
 		"mongodb://",
 		"amqp://",
 		"api_token",
@@ -119,6 +118,17 @@ func TestRecovererLogsOmitAuthorizationATSEC09(t *testing.T) {
 		t.Fatal("expected panic log")
 	}
 
+	ctxMap := logs.All()[0].ContextMap()
+	if ctxMap["panic_type"] != "string" {
+		t.Fatalf("panic_type = %v, want string", ctxMap["panic_type"])
+	}
+
+	site, ok := ctxMap["panic_site"].(string)
+	if !ok || !strings.Contains(site, ":") ||
+		!strings.HasSuffix(site, ":69") && !strings.Contains(site, "export_test.go:") {
+		t.Fatalf("panic_site = %v, want file:line", ctxMap["panic_site"])
+	}
+
 	assertLogsOmitSecrets(t, logs.All(), canaryAuth, "Bearer")
 }
 
@@ -128,7 +138,7 @@ func TestReplayLogsOmitPayloadATSEC09(t *testing.T) {
 	core, logs := observer.New(zapcore.InfoLevel)
 	fx := newFixtureLog(t, zap.New(core))
 	body := `{"type":"http_post","target":"https://example.invalid/webhook","payload":{"secret":"` + canaryPayload + `"}}`
-	created := doReq(t, fx.h, http.MethodPost, "/v1/jobs", platform.ValidToken(), "sec-09", body)
+	created := doReq(t, fx.h, http.MethodPost, "/v1/jobs", testutil.ValidToken(), "sec-09", body)
 	defer closeBody(t, created)
 
 	var id idBody
@@ -143,7 +153,7 @@ func TestReplayLogsOmitPayloadATSEC09(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = fx.st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = fx.st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           id.ID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -154,7 +164,7 @@ func TestReplayLogsOmitPayloadATSEC09(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	replayed := doReq(t, fx.h, http.MethodPost, "/v1/jobs/"+id.ID+"/replay", platform.ValidToken(), "", "")
+	replayed := doReq(t, fx.h, http.MethodPost, "/v1/jobs/"+id.ID+"/replay", testutil.ValidToken(), "", "")
 	defer closeBody(t, replayed)
 
 	if replayed.StatusCode != http.StatusAccepted {
@@ -165,7 +175,7 @@ func TestReplayLogsOmitPayloadATSEC09(t *testing.T) {
 		t.Fatal("expected job replayed log")
 	}
 
-	assertLogsOmitSecrets(t, logs.All(), canaryPayload, platform.ValidToken(), testTarget)
+	assertLogsOmitSecrets(t, logs.All(), canaryPayload, testutil.ValidToken(), testTarget)
 }
 
 func TestHopperRuntimeUIDATSEC07(t *testing.T) {

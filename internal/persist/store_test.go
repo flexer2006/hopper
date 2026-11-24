@@ -12,11 +12,13 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/flexer2006/hopper/internal/deliver"
+	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/query"
 	"github.com/flexer2006/hopper/internal/replay"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
 type frozenClock struct {
@@ -54,14 +56,14 @@ func (c *frozenClock) add(d time.Duration) {
 	c.ts = c.ts.Add(d)
 }
 
-func newStore(t *testing.T, clk *frozenClock, lease time.Duration) *persist.Store {
+func newStore(t *testing.T, clk *frozenClock, lease time.Duration) *persistmem.Store {
 	t.Helper()
 
 	if clk == nil {
 		clk = newClock(t)
 	}
 
-	return persist.NewMemory(clk.now, lease)
+	return persistmem.New(clk.now, lease)
 }
 
 func testRecord(id, key string, maxAttempts int) enqueue.Record {
@@ -76,8 +78,7 @@ func testRecord(id, key string, maxAttempts int) enqueue.Record {
 	}
 }
 
-//nolint:gocritic // hugeParam: enqueue.Record fixture
-func mustInsert(t *testing.T, st *persist.Store, rec enqueue.Record) {
+func mustInsert(t *testing.T, st *persistmem.Store, rec enqueue.Record) {
 	t.Helper()
 
 	err := st.Insert(t.Context(), rec)
@@ -86,7 +87,7 @@ func mustInsert(t *testing.T, st *persist.Store, rec enqueue.Record) {
 	}
 }
 
-func mustClaim(t *testing.T, st *persist.Store) deliver.ClaimOut {
+func mustClaim(t *testing.T, st *persistmem.Store) deliver.ClaimOut {
 	t.Helper()
 
 	out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: testJobID, WorkerID: testWorker})
@@ -128,7 +129,10 @@ func TestInsertQueuedAndDuplicateKey(t *testing.T) {
 	}
 
 	again, err := st.Get(t.Context(), testJobID)
-	if err != nil || again.ID != testJobID {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if again.ID != testJobID {
 		t.Fatalf("original job missing after dup: %v %+v", err, again)
 	}
 
@@ -180,11 +184,14 @@ func TestClaimSuccessAndStaleFence(t *testing.T) {
 	}
 
 	got, err := st.Get(t.Context(), testJobID)
-	if err != nil || got.Status != domain.StatusRunning {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusRunning {
 		t.Fatalf("Get() after claim = %+v %v", got, err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   "deadbeefdeadbeefdeadbeefdeadbeef",
 		Status:       domain.StatusSucceeded,
@@ -194,7 +201,7 @@ func TestClaimSuccessAndStaleFence(t *testing.T) {
 		t.Fatalf("stale fence err = %v", err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusSucceeded,
@@ -205,7 +212,10 @@ func TestClaimSuccessAndStaleFence(t *testing.T) {
 	}
 
 	got, err = st.Get(t.Context(), testJobID)
-	if err != nil || got.Status != domain.StatusSucceeded {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusSucceeded {
 		t.Fatalf("Get() after success = %+v %v", got, err)
 	}
 
@@ -228,7 +238,7 @@ func TestSuccessOutcomeDoesNotBumpGeneration(t *testing.T) {
 	}
 
 	out := mustClaim(t, st)
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusSucceeded,
@@ -263,7 +273,7 @@ func TestRetryOutcomeNotBeforeAndGenerationCAS(t *testing.T) {
 	}
 
 	out := mustClaim(t, st)
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Queue:        "jobs.delay.1s",
@@ -348,7 +358,10 @@ func TestDeliveryStartsCap(t *testing.T) {
 		_ = mustClaim(t, st)
 		clk.add(2 * time.Second)
 		ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
-		if err != nil || !ok {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !ok {
 			t.Fatalf("RecoverExpiredLease() ok=%v err=%v", ok, err)
 		}
 	}
@@ -359,7 +372,10 @@ func TestDeliveryStartsCap(t *testing.T) {
 	}
 
 	got, err := st.Get(t.Context(), testJobID)
-	if err != nil || got.Status != domain.StatusDead {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusDead {
 		t.Fatalf("Get() after cap = %+v %v", got, err)
 	}
 }
@@ -374,18 +390,27 @@ func TestRecoverExpiredLeaseFakeClock(t *testing.T) {
 	mustClaim(t, st)
 
 	ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
-	if err != nil || ok {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
 		t.Fatalf("unexpired recover ok=%v err=%v", ok, err)
 	}
 
 	clk.add(31 * time.Second)
 	ok, err = st.RecoverExpiredLease(t.Context(), testJobID)
-	if err != nil || !ok {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ok {
 		t.Fatalf("expired recover ok=%v err=%v", ok, err)
 	}
 
 	got, err := st.Get(t.Context(), testJobID)
-	if err != nil || got.Status != domain.StatusQueued {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusQueued {
 		t.Fatalf("Get() after lease recover = %+v %v", got, err)
 	}
 
@@ -400,7 +425,10 @@ func TestRecoverExpiredLeaseFakeClock(t *testing.T) {
 	}
 
 	ok, err = st.RecoverExpiredLease(t.Context(), "dddddddddddddddddddddddd")
-	if err != nil || ok {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if ok {
 		t.Fatalf("missing recover ok=%v err=%v", ok, err)
 	}
 }
@@ -459,7 +487,7 @@ func TestDeadOutcomeReplayAndCap(t *testing.T) {
 
 	for range domain.ReplayCap {
 		out := mustClaim(t, st)
-		err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+		_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 			ID:           testJobID,
 			FenceToken:   out.FenceToken,
 			Status:       domain.StatusDead,
@@ -476,7 +504,7 @@ func TestDeadOutcomeReplayAndCap(t *testing.T) {
 	}
 
 	out := mustClaim(t, st)
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -545,7 +573,7 @@ func TestCommitOutcomeWrongCycleAfterReplay(t *testing.T) {
 	mustInsert(t, st, testRecord(testJobID, testKey, 5))
 
 	out := mustClaim(t, st)
-	err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -562,7 +590,7 @@ func TestCommitOutcomeWrongCycleAfterReplay(t *testing.T) {
 	}
 
 	out = mustClaim(t, st)
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -573,7 +601,7 @@ func TestCommitOutcomeWrongCycleAfterReplay(t *testing.T) {
 		t.Fatalf("omitted cycle after replay err = %v, want ErrStaleFence", err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -585,7 +613,10 @@ func TestCommitOutcomeWrongCycleAfterReplay(t *testing.T) {
 	}
 
 	got, err := st.Get(t.Context(), testJobID)
-	if err != nil || got.Cycle != 1 || got.Status != domain.StatusDead {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Cycle != 1 || got.Status != domain.StatusDead {
 		t.Fatalf("Get() after replay outcome = %+v %v", got, err)
 	}
 }
@@ -594,7 +625,7 @@ func TestCommitOutcomeRejectsRunning(t *testing.T) {
 	t.Parallel()
 
 	st := newStore(t, nil, time.Second)
-	err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:         testJobID,
 		FenceToken: "aa",
 		Status:     domain.StatusRunning,
@@ -637,7 +668,7 @@ func TestClaimEmptyWorker(t *testing.T) {
 func TestInsertMoreValidation(t *testing.T) {
 	t.Parallel()
 
-	st := persist.NewMemory(nil, 0)
+	st := persistmem.New(nil, 0)
 
 	rec := testRecord(testJobID, testKey, 5)
 	rec.RequestHash = "zz"
@@ -740,7 +771,7 @@ func TestOutcomeRecordsAttempts(t *testing.T) {
 	mustInsert(t, st, testRecord(testJobID, testKey, 5))
 
 	out := mustClaim(t, st)
-	err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		Attempts: []domain.Attempt{{
 			At:         time.Now().UTC(),
 			Outcome:    domain.OutcomeSuccess,
@@ -764,7 +795,7 @@ func TestCommitOutcomeEmptyFence(t *testing.T) {
 
 	st := newStore(t, nil, time.Second)
 
-	err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:     testJobID,
 		Status: domain.StatusSucceeded,
 	})
@@ -793,12 +824,15 @@ func TestListDead(t *testing.T) {
 	mustInsert(t, st, testRecord(testJobID, testKey, 5))
 
 	items, err := st.ListDead(t.Context(), 10)
-	if err != nil || len(items) != 0 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 0 {
 		t.Fatalf("empty dead list = %+v %v", items, err)
 	}
 
 	out := mustClaim(t, st)
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -810,7 +844,10 @@ func TestListDead(t *testing.T) {
 	}
 
 	items, err = st.ListDead(t.Context(), 0)
-	if err != nil || len(items) != 1 || items[0].ID != testJobID || items[0].Status != domain.StatusDead {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != testJobID || items[0].Status != domain.StatusDead {
 		t.Fatalf("list dead = %+v %v", items, err)
 	}
 }
@@ -834,7 +871,7 @@ func TestListDeadOrderAndClamp(t *testing.T) {
 			t.Fatalf("Claim(%s) err = %v", id, err)
 		}
 
-		err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+		_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 			ID:           id,
 			FenceToken:   out.FenceToken,
 			Status:       domain.StatusDead,
@@ -850,7 +887,10 @@ func TestListDeadOrderAndClamp(t *testing.T) {
 	}
 
 	items, err := st.ListDead(t.Context(), 100)
-	if err != nil || len(items) != query.DefaultListLimit {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(items) != query.DefaultListLimit {
 		t.Fatalf("ListDead(100) len=%d err=%v, want %d (AT-LIST-01)", len(items), err, query.DefaultListLimit)
 	}
 
@@ -870,7 +910,10 @@ func TestListDeadOrderAndClamp(t *testing.T) {
 	}
 
 	one, err := st.ListDead(t.Context(), 1)
-	if err != nil || len(one) != 1 || one[0].ID != newest {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(one) != 1 || one[0].ID != newest {
 		t.Fatalf("ListDead(1) = %+v err=%v", one, err)
 	}
 }
@@ -883,7 +926,7 @@ func TestReplayResetsCountersAndHistory(t *testing.T) {
 	mustInsert(t, st, testRecord(testJobID, testKey, 5))
 	out := mustClaim(t, st)
 
-	err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		Attempts: []domain.Attempt{{
 			At:         time.Now().UTC(),
 			Error:      "gone",
@@ -927,7 +970,10 @@ func TestReplayResetsCountersAndHistory(t *testing.T) {
 	}
 
 	existing, err := st.ByProducerKey(t.Context(), testKey)
-	if err != nil || existing.DispatchStatus != "pending" || existing.Kind != "enqueue" ||
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if existing.DispatchStatus != "pending" || existing.Kind != "enqueue" ||
 		existing.Queue != "jobs" || existing.Generation != 3 {
 		t.Fatalf("ByProducerKey() = %+v err=%v", existing, err)
 	}
@@ -945,7 +991,7 @@ func TestDeadOutcomeForcesDLQQueue(t *testing.T) {
 	mustInsert(t, st, testRecord(testJobID, testKey, 5))
 	out := mustClaim(t, st)
 
-	err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Status:       domain.StatusDead,
@@ -957,7 +1003,10 @@ func TestDeadOutcomeForcesDLQQueue(t *testing.T) {
 	}
 
 	existing, err := st.ByProducerKey(t.Context(), testKey)
-	if err != nil || existing.Kind != "dlq" || existing.Queue != domain.QueueDLQ ||
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if existing.Kind != "dlq" || existing.Queue != domain.QueueDLQ ||
 		existing.DispatchStatus != "pending" {
 		t.Fatalf("dead dispatch = %+v err=%v", existing, err)
 	}
@@ -966,7 +1015,7 @@ func TestDeadOutcomeForcesDLQQueue(t *testing.T) {
 func TestHotStructLayoutZeroPadding(t *testing.T) {
 	t.Parallel()
 
-	types := []struct {
+	types := [...]struct {
 		typ      reflect.Type
 		wantSize uintptr
 	}{
@@ -974,8 +1023,9 @@ func TestHotStructLayoutZeroPadding(t *testing.T) {
 		{typ: reflect.TypeFor[domain.Attempt](), wantSize: 104},
 		{typ: reflect.TypeFor[enqueue.Record](), wantSize: 112},
 		{typ: reflect.TypeFor[query.Job](), wantSize: 216},
-		{typ: reflect.TypeFor[deliver.ClaimOut](), wantSize: 136},
-		{typ: reflect.TypeFor[deliver.OutcomeIn](), wantSize: 112},
+		{typ: reflect.TypeFor[deliver.ClaimOut](), wantSize: 168},
+		{typ: reflect.TypeFor[deliver.OutcomeIn](), wantSize: 120},
+		{typ: reflect.TypeFor[dispatch.Intent](), wantSize: 88},
 	}
 
 	for _, tc := range types {

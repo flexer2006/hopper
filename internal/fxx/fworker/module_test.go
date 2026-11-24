@@ -16,8 +16,9 @@ import (
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
 	"github.com/flexer2006/hopper/internal/fxx/fworker"
-	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/platform"
+	"github.com/flexer2006/hopper/internal/testutil"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
@@ -37,15 +38,17 @@ type onceSource struct {
 	sent atomic.Bool
 }
 
-func (nopPublisher) PublishJob(context.Context, string, string) error { return nil }
+func (nopPublisher) PublishJob(_ context.Context, _, _ string) error { return nil }
 
-func (blockSource) Next(ctx context.Context) (worker.Delivery, error) { //nolint:ireturn // test fake Source
+func (nopPublisher) PublishKnownDLQ(_ context.Context, _ string, _ int, _ string) error { return nil }
+
+func (blockSource) Next(ctx context.Context) (worker.Delivery, error) {
 	<-ctx.Done()
 
 	return nil, ctx.Err()
 }
 
-func (okHTTP) Post(context.Context, deliver.HTTPRequest) (deliver.HTTPResult, error) {
+func (okHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPResult, error) {
 	return deliver.HTTPResult{StatusCode: http.StatusOK}, nil
 }
 
@@ -61,7 +64,9 @@ func (d *ackDelivery) Ack() error {
 	return nil
 }
 
-func (s *onceSource) Next(ctx context.Context) (worker.Delivery, error) { //nolint:ireturn // test fake Source
+func (d *ackDelivery) Nack(_ bool) error { return nil }
+
+func (s *onceSource) Next(ctx context.Context) (worker.Delivery, error) {
 	if s.sent.CompareAndSwap(false, true) {
 		return s.msg, nil
 	}
@@ -74,7 +79,7 @@ func (s *onceSource) Next(ctx context.Context) (worker.Delivery, error) { //noli
 func bindWorker(t *testing.T) {
 	t.Helper()
 
-	path, err := platform.WriteTempConfig(t.TempDir(), platform.ValidToken())
+	path, err := testutil.WriteTempConfig(t.TempDir(), testutil.ValidToken())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +87,8 @@ func bindWorker(t *testing.T) {
 	t.Setenv(platform.ConfigFileEnv, path)
 }
 
-func frozenMemory() *persist.Store {
-	return persist.NewMemory(func() time.Time {
+func frozenMemory() *persistmem.Store {
+	return persistmem.New(func() time.Time {
 		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 }
@@ -93,20 +98,51 @@ func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 func TestNewAppStartStop(t *testing.T) { //nolint:paralleltest // t.Setenv is process-wide
 	bindWorker(t)
 
-	err := platform.StartStop(t.Context(), fworker.NewApp(fx.NopLogger))
+	st := frozenMemory()
+
+	err := testutil.StartStop(t.Context(), fworker.NewApp(
+		fx.NopLogger,
+		fx.Provide(func() deliver.Jobs { return st }),
+		fx.Provide(func() worker.Source { return blockSource{} }),
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestNewAppStopTimeoutFromYAML(t *testing.T) {
+func TestNewAppRequiresWorkerDependencies(t *testing.T) { //nolint:paralleltest // t.Setenv is process-wide
+	bindWorker(t)
+
+	app := fworker.NewApp(fx.NopLogger)
+	if app.Err() == nil {
+		t.Fatal("expected missing deliver.Jobs / worker.Source error without optional tags")
+	}
+}
+
+func TestNewAppStopTimeoutIncludesHeadroom(t *testing.T) {
 	bindWorker(t)
 	t.Setenv(platform.WorkerShutdownTimeoutEnv, "8s")
 
-	app := fworker.NewApp(fx.NopLogger)
-	if app.StopTimeout() != 8*time.Second {
-		t.Fatalf("StopTimeout = %s, want 8s", app.StopTimeout())
+	st := frozenMemory()
+
+	app := fworker.NewApp(
+		fx.NopLogger,
+		fx.Provide(func() deliver.Jobs { return st }),
+		fx.Provide(func() worker.Source { return blockSource{} }),
+	)
+	if app.StopTimeout() != 12*time.Second {
+		t.Fatalf("StopTimeout = %s, want 12s (8s + 4s headroom)", app.StopTimeout())
 	}
+}
+
+func newTestWorkerApp(st *persistmem.Store) *fx.App {
+	return fworker.NewApp(
+		fx.NopLogger,
+		fx.Provide(func() dispatch.Jobs { return st }),
+		fx.Provide(func() deliver.Jobs { return st }),
+		fx.Provide(func() dispatch.Publisher { return nopPublisher{} }),
+		fx.Provide(func() worker.Source { return blockSource{} }),
+	)
 }
 
 func TestNewAppConsumeLifecycle(t *testing.T) { //nolint:paralleltest // t.Setenv is process-wide
@@ -114,13 +150,7 @@ func TestNewAppConsumeLifecycle(t *testing.T) { //nolint:paralleltest // t.Seten
 
 	st := frozenMemory()
 
-	err := platform.StartStop(t.Context(), fworker.NewApp(
-		fx.NopLogger,
-		fx.Provide(func() dispatch.Jobs { return st }),
-		fx.Provide(func() deliver.Jobs { return st }),
-		fx.Provide(func() dispatch.Publisher { return nopPublisher{} }),
-		fx.Provide(func() worker.Source { return blockSource{} }),
-	))
+	err := testutil.StartStop(t.Context(), newTestWorkerApp(st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +184,7 @@ func TestNewAppConsumeWithoutPublisherAcks(t *testing.T) { //nolint:paralleltest
 		fx.NopLogger,
 		fx.Provide(func() deliver.Jobs { return st }),
 		fx.Provide(func() worker.Source { return src }),
-		fx.Decorate(func(deliver.HTTP) deliver.HTTP { return okHTTP{} }),
+		fx.Decorate(func(_ deliver.HTTP) deliver.HTTP { return okHTTP{} }),
 	)
 
 	err = app.Err()
@@ -184,7 +214,10 @@ func TestNewAppConsumeWithoutPublisherAcks(t *testing.T) { //nolint:paralleltest
 	}
 
 	got, err := st.Get(t.Context(), "aaaaaaaaaaaaaaaaaaaaaaaa")
-	if err != nil || got.Status != domain.StatusSucceeded {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusSucceeded {
 		t.Fatalf("Get() = %+v err=%v", got, err)
 	}
 }
@@ -194,11 +227,7 @@ func TestNewAppRelayLifecycle(t *testing.T) { //nolint:paralleltest // t.Setenv 
 
 	st := frozenMemory()
 
-	err := platform.StartStop(t.Context(), fworker.NewApp(
-		fx.NopLogger,
-		fx.Provide(func() dispatch.Jobs { return st }),
-		fx.Provide(func() dispatch.Publisher { return nopPublisher{} }),
-	))
+	err := testutil.StartStop(t.Context(), newTestWorkerApp(st))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,24 +238,18 @@ func TestNewAppStartStopCycles(t *testing.T) { //nolint:paralleltest // t.Setenv
 
 	st := frozenMemory()
 
-	app := fworker.NewApp(
-		fx.NopLogger,
-		fx.Provide(func() dispatch.Jobs { return st }),
-		fx.Provide(func() deliver.Jobs { return st }),
-		fx.Provide(func() dispatch.Publisher { return nopPublisher{} }),
-		fx.Provide(func() worker.Source { return blockSource{} }),
-	)
+	app := newTestWorkerApp(st)
 
-	err := platform.StartStopCycles(t.Context(), app, 3)
+	err := testutil.StartStopCycles(t.Context(), app, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if platform.GoroutineCount() == 0 {
+	if testutil.GoroutineCount() == 0 {
 		t.Fatal("GoroutineCount() = 0, want > 0")
 	}
 
-	rep, err := platform.DetectLeakedGoroutines()
+	rep, err := testutil.DetectLeakedGoroutines()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,9 +24,22 @@ func NackDrop(delivery *amqp.Delivery) error {
 		return ErrAckChannel
 	}
 
-	err := delivery.Nack(ackMultiple, nackRequeue)
+	err := delivery.Nack(ackMultiple, nackDrop)
 	if err != nil {
 		return fmt.Errorf("nack: %w", err)
+	}
+
+	return nil
+}
+
+func NackRequeue(delivery *amqp.Delivery) error {
+	if delivery == nil || delivery.Acknowledger == nil {
+		return ErrAckChannel
+	}
+
+	err := delivery.Nack(ackMultiple, nackRequeue)
+	if err != nil {
+		return fmt.Errorf("nack requeue: %w", err)
 	}
 
 	return nil

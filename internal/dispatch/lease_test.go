@@ -18,7 +18,10 @@ func TestTickLeasesExpiredRunningQueuedPending(t *testing.T) {
 	st, clk, _ := claimedJob(t)
 
 	ids, err := st.ListExpiredLeases(t.Context(), 8)
-	if err != nil || len(ids) != 0 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(ids) != 0 {
 		t.Fatalf("unexpired list = %v err=%v", ids, err)
 	}
 
@@ -31,12 +34,18 @@ func TestTickLeasesExpiredRunningQueuedPending(t *testing.T) {
 	}
 
 	got, err := st.Get(t.Context(), testJobID)
-	if err != nil || got.Status != domain.StatusQueued {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusQueued {
 		t.Fatalf("after TickLeases Get = %+v err=%v", got, err)
 	}
 
 	pending, err := st.ListPending(t.Context(), 8)
-	if err != nil || len(pending) != 1 || pending[0].Queue != "jobs" ||
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pending) != 1 || pending[0].Queue != "jobs" ||
 		pending[0].Kind != dispatch.IntentEnqueue || pending[0].Generation != 2 {
 		t.Fatalf("pending after recover = %+v err=%v", pending, err)
 	}
@@ -54,11 +63,14 @@ func TestTickLeasesUnexpiredNoTransition(t *testing.T) {
 	}
 
 	got, err := st.Get(t.Context(), testJobID)
-	if err != nil || got.Status != domain.StatusRunning {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Status != domain.StatusRunning {
 		t.Fatalf("unexpired Get = %+v err=%v", got, err)
 	}
 
-	err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:           testJobID,
 		FenceToken:   out.FenceToken,
 		Queue:        "jobs",

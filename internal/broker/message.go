@@ -7,6 +7,8 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
+
+	"github.com/flexer2006/hopper/internal/domain"
 )
 
 type EnqueueMessage struct {
@@ -23,7 +25,7 @@ type DLQMessage struct {
 }
 
 func MarshalEnqueue(jobID string) ([]byte, error) {
-	if !validHex(jobID, hexIDLen) {
+	if !domain.ValidJobID(jobID) {
 		return nil, ErrInvalidJobID
 	}
 
@@ -50,7 +52,7 @@ func ParseEnqueue(body []byte) (string, error) {
 		return "", fmt.Errorf("%w: %w", ErrInvalidEnqueue, err)
 	}
 
-	if !validHex(msg.JobID, hexIDLen) {
+	if !domain.ValidJobID(msg.JobID) {
 		return "", ErrInvalidJobID
 	}
 
@@ -58,7 +60,7 @@ func ParseEnqueue(body []byte) (string, error) {
 }
 
 func MarshalKnownDLQ(jobID string, cycle int, reason string) ([]byte, error) {
-	if !validHex(jobID, hexIDLen) {
+	if !domain.ValidJobID(jobID) {
 		return nil, ErrInvalidJobID
 	}
 
@@ -84,7 +86,7 @@ func MarshalKnownDLQ(jobID string, cycle int, reason string) ([]byte, error) {
 }
 
 func MarshalGhostDLQ(jobID string) ([]byte, error) {
-	if !validHex(jobID, hexIDLen) {
+	if !domain.ValidJobID(jobID) {
 		return nil, ErrInvalidJobID
 	}
 
@@ -171,7 +173,7 @@ func validateDLQ(msg *DLQMessage) error {
 }
 
 func validateMalformedDLQ(msg *DLQMessage) error {
-	if msg.JobID != "" || msg.Cycle != nil || !validHex(msg.BodySHA256, hexHashLen) {
+	if msg.JobID != "" || msg.Cycle != nil || !domain.ValidHex(msg.BodySHA256, domain.HashHexLen) {
 		return ErrInvalidDLQ
 	}
 
@@ -183,7 +185,7 @@ func validateMalformedDLQ(msg *DLQMessage) error {
 }
 
 func validateGhostDLQ(msg *DLQMessage) error {
-	if !validHex(msg.JobID, hexIDLen) || msg.Cycle != nil || msg.BodySHA256 != "" || msg.BodySize != nil {
+	if !domain.ValidJobID(msg.JobID) || msg.Cycle != nil || msg.BodySHA256 != "" || msg.BodySize != nil {
 		return ErrInvalidDLQ
 	}
 
@@ -191,7 +193,7 @@ func validateGhostDLQ(msg *DLQMessage) error {
 }
 
 func validateKnownDLQ(msg *DLQMessage) error {
-	if !knownDLQReason(msg.Reason) || !validHex(msg.JobID, hexIDLen) {
+	if !knownDLQReason(msg.Reason) || !domain.ValidJobID(msg.JobID) {
 		return ErrInvalidDLQ
 	}
 

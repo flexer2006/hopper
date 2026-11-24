@@ -15,7 +15,7 @@ type fakeAck struct {
 	lastRequeue bool
 }
 
-func (fake *fakeAck) Ack(uint64, bool) error {
+func (fake *fakeAck) Ack(_ uint64, _ bool) error {
 	fake.acks++
 
 	return fake.err
@@ -28,7 +28,7 @@ func (fake *fakeAck) Nack(_ uint64, _, requeue bool) error {
 	return fake.err
 }
 
-func (fake *fakeAck) Reject(uint64, bool) error { return nil }
+func (fake *fakeAck) Reject(_ uint64, _ bool) error { return nil }
 
 func TestAckAndNackDrop(t *testing.T) {
 	t.Parallel()
@@ -65,6 +65,22 @@ func TestAckAndNackDrop(t *testing.T) {
 		}
 	})
 
+	t.Run("nack requeue", func(t *testing.T) {
+		t.Parallel()
+
+		ack := &fakeAck{}
+		delivery := amqp.Delivery{Acknowledger: ack}
+
+		err := broker.NackRequeue(&delivery)
+		if err != nil {
+			t.Fatalf("NackRequeue: %v", err)
+		}
+
+		if ack.nacks != 1 || !ack.lastRequeue {
+			t.Fatalf("nack requeue=%v, want true", ack.lastRequeue)
+		}
+	})
+
 	t.Run("missing channel", func(t *testing.T) {
 		t.Parallel()
 
@@ -74,6 +90,16 @@ func TestAckAndNackDrop(t *testing.T) {
 		}
 
 		err = broker.NackDrop(&amqp.Delivery{})
+		if !errors.Is(err, broker.ErrAckChannel) {
+			t.Fatalf("err = %v", err)
+		}
+
+		err = broker.NackRequeue(nil)
+		if !errors.Is(err, broker.ErrAckChannel) {
+			t.Fatalf("err = %v", err)
+		}
+
+		err = broker.NackRequeue(&amqp.Delivery{})
 		if !errors.Is(err, broker.ErrAckChannel) {
 			t.Fatalf("err = %v", err)
 		}
@@ -92,6 +118,11 @@ func TestAckAndNackDrop(t *testing.T) {
 		}
 
 		err = broker.NackDrop(&delivery)
+		if !errors.Is(err, want) {
+			t.Fatalf("err = %v", err)
+		}
+
+		err = broker.NackRequeue(&delivery)
 		if !errors.Is(err, want) {
 			t.Fatalf("err = %v", err)
 		}

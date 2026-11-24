@@ -18,4 +18,5 @@ var (
 	ErrInvalidHTTPStatus  = errors.New("invalid http status")
 	ErrInvalidBackoff     = errors.New("invalid backoff")
 	ErrInvalidLocalKind   = errors.New("invalid local error kind")
+	ErrLeaseBudget        = errors.New("claim lease shorter than persist budget")
 )

@@ -10,7 +10,7 @@ import (
 )
 
 func historyConcat() bson.D {
-	return bson.D{{Key: "$slice", Value: bson.A{
+	return bson.D{{Key: opSlice, Value: bson.A{
 		bson.D{{Key: opConcatArrays, Value: bson.A{
 			bson.A{"$dispatch"},
 			bson.D{{Key: opIfNull, Value: bson.A{"$dispatch_history", bson.A{}}}},
@@ -34,24 +34,43 @@ func pendingDispatch(intent, queue string, cycle any) bson.D {
 		{Key: fStatus, Value: dispatch.StatusPending},
 		{Key: "created_at", Value: serverNow},
 		{Key: fCycle, Value: cycle},
+		{Key: "published_at", Value: opRemove},
+		{Key: fNotBefore, Value: opRemove},
+		{Key: "attempt", Value: opRemove},
 	}
+}
+
+func setField(doc bson.D, key string, val any) bson.D {
+	for i := range doc {
+		if doc[i].Key == key {
+			doc[i].Value = val
+
+			return doc
+		}
+	}
+
+	return append(doc, bson.E{Key: key, Value: val})
 }
 
 func unsetFence() bson.D {
 	return bson.D{{Key: opUnset, Value: bson.A{fFenceToken, "claimed_by", fClaimExpiresAt}}}
 }
 
-func CapDeadPipeline() mongo.Pipeline {
+func statusDispatchPipeline(status domain.Status, intent, queue string) mongo.Pipeline {
 	return mongo.Pipeline{
 		bson.D{{Key: opSet, Value: bson.D{
-			{Key: fStatus, Value: string(domain.StatusDead)},
+			{Key: fStatus, Value: string(status)},
 			{Key: fUpdatedAt, Value: serverNow},
 			{Key: fDispatchHistory, Value: historyConcat()},
-			{Key: fDispatch, Value: pendingDispatch(dispatch.IntentDLQ, domain.QueueDLQ, pathCycle)},
+			{Key: fDispatch, Value: pendingDispatch(intent, queue, pathCycle)},
 		}}},
 		unsetFence(),
 		bson.D{{Key: opUnset, Value: bson.A{fNotBefore}}},
 	}
+}
+
+func CapDeadPipeline() mongo.Pipeline {
+	return statusDispatchPipeline(domain.StatusDead, dispatch.IntentDLQ, domain.QueueDLQ)
 }
 
 func EnqueuePendingPipeline() mongo.Pipeline {
@@ -66,16 +85,7 @@ func EnqueuePendingPipeline() mongo.Pipeline {
 }
 
 func LeaseRecoverPipeline() mongo.Pipeline {
-	return mongo.Pipeline{
-		bson.D{{Key: opSet, Value: bson.D{
-			{Key: fStatus, Value: string(domain.StatusQueued)},
-			{Key: fUpdatedAt, Value: serverNow},
-			{Key: fDispatchHistory, Value: historyConcat()},
-			{Key: fDispatch, Value: pendingDispatch(dispatch.IntentEnqueue, domain.QueueJobs, pathCycle)},
-		}}},
-		unsetFence(),
-		bson.D{{Key: opUnset, Value: bson.A{fNotBefore}}},
-	}
+	return statusDispatchPipeline(domain.StatusQueued, dispatch.IntentEnqueue, domain.QueueJobs)
 }
 
 func ReplayPipeline(by string) mongo.Pipeline {
@@ -94,7 +104,7 @@ func ReplayPipeline(by string) mongo.Pipeline {
 			{Key: "delivery_starts", Value: 0},
 			{Key: "replay_count", Value: bson.D{{Key: opAdd, Value: bson.A{"$replay_count", 1}}}},
 			{Key: fUpdatedAt, Value: serverNow},
-			{Key: "replay_history", Value: bson.D{{Key: "$slice", Value: bson.A{
+			{Key: "replay_history", Value: bson.D{{Key: opSlice, Value: bson.A{
 				bson.D{{Key: opConcatArrays, Value: bson.A{
 					bson.A{entry},
 					bson.D{{Key: opIfNull, Value: bson.A{"$replay_history", bson.A{}}}},
@@ -113,7 +123,6 @@ func ReplayPipeline(by string) mongo.Pipeline {
 	}
 }
 
-//nolint:gocritic // hugeParam: matches deliver.OutcomeIn
 func OutcomePipeline(in deliver.OutcomeIn) mongo.Pipeline {
 	set := bson.D{
 		{Key: fAttempts, Value: appendAttempts(in.Attempts)},
@@ -128,13 +137,18 @@ func OutcomePipeline(in deliver.OutcomeIn) mongo.Pipeline {
 	}
 
 	if in.Status == domain.StatusSucceeded {
+		set = append(set,
+			bson.E{Key: fDispatchStatus, Value: dispatch.StatusPublished},
+			bson.E{Key: fPublishedAt, Value: bson.D{{Key: opIfNull, Value: bson.A{"$" + fPublishedAt, serverNow}}}},
+		)
+		stages[0] = bson.D{{Key: opSet, Value: set}}
+
 		return append(stages, bson.D{{Key: opUnset, Value: bson.A{fNotBefore}}})
 	}
 
 	return append(stages, retryOutcomeStages(in)...)
 }
 
-//nolint:gocritic // hugeParam: matches deliver.OutcomeIn
 func retryOutcomeStages(in deliver.OutcomeIn) mongo.Pipeline {
 	intent := dispatch.IntentRetry
 	queue := in.Queue
@@ -149,7 +163,7 @@ func retryOutcomeStages(in deliver.OutcomeIn) mongo.Pipeline {
 	}
 
 	dispatchSet := pendingDispatch(intent, queue, pathCycle)
-	dispatchSet = append(dispatchSet, bson.E{Key: "attempt", Value: in.AttemptsDone})
+	dispatchSet = setField(dispatchSet, "attempt", in.AttemptsDone)
 
 	setFields := bson.D{
 		{Key: fDispatchHistory, Value: historyConcat()},
@@ -161,7 +175,7 @@ func retryOutcomeStages(in deliver.OutcomeIn) mongo.Pipeline {
 	if in.DelaySeconds > 0 {
 		due := bson.D{{Key: opAdd, Value: bson.A{serverNow, int64(in.DelaySeconds) * msPerSecond}}}
 
-		dispatchSet = append(dispatchSet, bson.E{Key: fNotBefore, Value: due})
+		dispatchSet = setField(dispatchSet, fNotBefore, due)
 
 		setFields[1].Value = dispatchSet
 		setFields = append(setFields, bson.E{Key: fNotBefore, Value: due})

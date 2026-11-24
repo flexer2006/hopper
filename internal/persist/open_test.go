@@ -1,11 +1,16 @@
-package persist //nolint:testpackage // unexported closer, adopt, Store fields
+package persist //nolint:testpackage // unexported closer, adopt, readyClient, Store fields
 
 import (
 	"context"
 	"errors"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
@@ -14,18 +19,57 @@ type fakeClient struct {
 	pings, disconnects     int
 }
 
+type fakeReadyClient struct {
+	fakeClient
+
+	gotModels []mongo.IndexModel
+	helloErr  error
+	indexErr  error
+	drv       driverColl
+	gotDB     string
+	gotColl   string
+	helloDoc  bson.M
+}
+
 const replicaURI = "mongodb://localhost:27017/?replicaSet=rs0"
 
-func (f *fakeClient) Ping(context.Context, *readpref.ReadPref) error {
+func (f *fakeClient) Ping(_ context.Context, _ *readpref.ReadPref) error {
 	f.pings++
 
 	return f.pingErr
 }
 
-func (f *fakeClient) Disconnect(context.Context) error {
+func (f *fakeClient) Disconnect(_ context.Context) error {
 	f.disconnects++
 
 	return f.disconnectErr
+}
+
+func (f *fakeReadyClient) hello(_ context.Context) (bson.M, error) {
+	if f.helloErr != nil {
+		return nil, f.helloErr
+	}
+
+	return f.helloDoc, nil
+}
+
+func (f *fakeReadyClient) createIndexes(
+	_ context.Context,
+	db, coll string,
+	models []mongo.IndexModel,
+) error {
+	f.gotDB = db
+	f.gotColl = coll
+	f.gotModels = models
+
+	return f.indexErr
+}
+
+func (f *fakeReadyClient) collection(db, coll string) driverColl {
+	f.gotDB = db
+	f.gotColl = coll
+
+	return f.drv
 }
 
 func TestStoreOpenNilReceiver(t *testing.T) {
@@ -70,7 +114,7 @@ func TestStoreAdoptCopiesEveryField(t *testing.T) {
 	fence := func() (string, error) { return "fence", nil }
 
 	opened := new(Store)
-	opened.coll = newMem(now)
+	opened.coll = &mongoColl{coll: &fakeDriverColl{}}
 	opened.now = now
 	opened.newFence = fence
 	opened.client = client
@@ -88,7 +132,10 @@ func TestStoreAdoptCopiesEveryField(t *testing.T) {
 	}
 
 	got, err := store.newFence()
-	if err != nil || got != "fence" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != "fence" {
 		t.Fatalf("adopt() newFence = %q %v", got, err)
 	}
 }
@@ -99,17 +146,22 @@ func TestStoreCloseReleasesClientAndPingReportsNotOpen(t *testing.T) {
 	client := &fakeClient{}
 
 	store := new(Store)
-
-	store.coll = newMem(nil)
+	store.coll = &mongoColl{coll: &fakeDriverColl{}}
 	store.client = client
 
 	err := store.Ping(t.Context())
-	if err != nil || client.pings != 1 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if client.pings != 1 {
 		t.Fatalf("Ping() before Close err = %v pings = %d", err, client.pings)
 	}
 
 	err = store.Close(t.Context())
-	if err != nil || client.disconnects != 1 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if client.disconnects != 1 {
 		t.Fatalf("Close() err = %v disconnects = %d", err, client.disconnects)
 	}
 
@@ -123,7 +175,10 @@ func TestStoreCloseReleasesClientAndPingReportsNotOpen(t *testing.T) {
 	}
 
 	err = store.Close(t.Context())
-	if err != nil || client.disconnects != 1 {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if client.disconnects != 1 {
 		t.Fatalf("second Close() err = %v disconnects = %d, want idempotent", err, client.disconnects)
 	}
 
@@ -201,5 +256,165 @@ func TestBindOpenCloseStopDisconnects(t *testing.T) {
 
 	if client.disconnects != 1 {
 		t.Fatalf("disconnects = %d, want 1", client.disconnects)
+	}
+}
+
+func TestOpenWithReadySeam(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+
+		fc := &fakeReadyClient{
+			helloDoc: bson.M{"setName": "rs0"},
+			drv:      &fakeDriverColl{},
+		}
+
+		store, err := openWith(
+			t.Context(),
+			Options{URI: replicaURI},
+			func(_ *options.ClientOptions) (readyClient, error) {
+				return fc, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("openWith() err = %v", err)
+		}
+
+		if store == nil || store.lease != defaultLease || fc.gotDB != "hopper" || fc.gotColl != "jobs" {
+			t.Fatalf("openWith() = %+v db=%s coll=%s", store, fc.gotDB, fc.gotColl)
+		}
+
+		if len(fc.gotModels) != 5 {
+			t.Fatalf("indexes created = %d, want 5", len(fc.gotModels))
+		}
+	})
+
+	t.Run("dial error redacts credentials", func(t *testing.T) {
+		t.Parallel()
+
+		secret := "s3cr3tPass"
+		_, err := openWith(t.Context(), Options{
+			URI: "mongodb://alice:" + secret + "@db.example:27017/hopper?replicaSet=rs0",
+		}, func(_ *options.ClientOptions) (readyClient, error) {
+			return nil, &url.Error{
+				Op:  "parse",
+				URL: "mongodb://alice:" + secret + "@db.example:27017/hopper?replicaSet=rs0",
+				Err: errors.New("bad port"),
+			}
+		})
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("dial error leaked secret or nil: %v", err)
+		}
+
+		if !strings.Contains(err.Error(), "[redacted]@db.example") {
+			t.Fatalf("dial error missing redaction marker: %v", err)
+		}
+	})
+
+	t.Run("ready errors disconnect and redact", func(t *testing.T) {
+		t.Parallel()
+
+		pingFail := &fakeReadyClient{}
+		pingFail.pingErr = errors.New("mongodb://u:p1@h/db")
+
+		idxFail := &fakeReadyClient{
+			helloDoc: bson.M{"setName": "rs0"},
+			indexErr: errors.New("idx"),
+		}
+		idxFail.disconnectErr = errors.New("disc")
+
+		cases := [...]struct {
+			name string
+
+			want   error
+			client *fakeReadyClient
+		}{
+			{
+				name:   "ping",
+				client: pingFail,
+			},
+			{
+				name:   "hello",
+				client: &fakeReadyClient{helloErr: errors.New("hello failed")},
+				want:   nil,
+			},
+			{
+				name:   "standalone",
+				client: &fakeReadyClient{helloDoc: bson.M{}},
+				want:   ErrStandalone,
+			},
+			{
+				name:   "indexes",
+				client: idxFail,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				_, err := openWith(
+					t.Context(),
+					Options{URI: replicaURI},
+					func(_ *options.ClientOptions) (readyClient, error) {
+						return tc.client, nil
+					},
+				)
+				if err == nil {
+					t.Fatal("expected error")
+				}
+
+				if tc.client.disconnects != 1 {
+					t.Fatalf("disconnects = %d, want 1", tc.client.disconnects)
+				}
+
+				if tc.want != nil && !errors.Is(err, tc.want) {
+					t.Fatalf("err = %v, want %v", err, tc.want)
+				}
+
+				if strings.Contains(err.Error(), "p1@") {
+					t.Fatalf("leaked password in err: %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestOpenRedactsCredentialsFromInvalidURI(t *testing.T) {
+	t.Parallel()
+
+	const secret = "topSecret%Pass#Word"
+	uri := "mongodb://alice:" + secret + "@localhost:27017/hopper?replicaSet=rs0"
+
+	_, err := Open(t.Context(), Options{URI: uri})
+	if err == nil {
+		t.Fatal("expected Open error for malformed password")
+	}
+
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "topSecret") {
+		t.Fatalf("Open() leaked credentials in error: %v", err)
+	}
+}
+
+func TestRedactURIErrorPreservesSentinels(t *testing.T) {
+	t.Parallel()
+
+	if redactURIError("op", nil) != nil {
+		t.Fatal("nil error must stay nil")
+	}
+
+	raw := errors.New("mongodb://u:secret@h/db: " + context.Canceled.Error())
+	wrapped := redactURIError("dial", errors.Join(context.Canceled, raw))
+	if !errors.Is(wrapped, context.Canceled) || strings.Contains(wrapped.Error(), "secret") {
+		t.Fatalf("wrapped = %v", wrapped)
+	}
+
+	var re *redactedError
+	if !errors.As(wrapped, &re) || !errors.Is(re.Unwrap(), context.Canceled) {
+		t.Fatalf("redactedError unwrap = %v", wrapped)
 	}
 }

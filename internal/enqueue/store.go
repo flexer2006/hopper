@@ -16,6 +16,7 @@ type Record struct {
 
 type Existing struct {
 	ID, RequestHash, DispatchStatus, Queue, Kind string
+	Status                                       domain.Status
 	Generation                                   int
 }
 

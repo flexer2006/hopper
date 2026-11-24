@@ -16,7 +16,7 @@ import (
 	"github.com/flexer2006/hopper/internal/deliver"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/persist"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
@@ -25,7 +25,7 @@ type seqHTTP struct {
 	n     atomic.Int32
 }
 
-func (s *seqHTTP) Post(context.Context, deliver.HTTPRequest) (deliver.HTTPResult, error) {
+func (s *seqHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPResult, error) {
 	i := int(s.n.Add(1) - 1)
 	if i >= len(s.codes) {
 		i = len(s.codes) - 1
@@ -36,12 +36,13 @@ func (s *seqHTTP) Post(context.Context, deliver.HTTPRequest) (deliver.HTTPResult
 
 func BenchmarkProcessSuccess(b *testing.B) {
 	clk := newClock()
-	st := persist.NewMemory(clk.now, 30*time.Second)
+	st := persistmem.New(clk.now, 30*time.Second)
 
 	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := worker.New(st, httpStub, &stubAux{}, &stubRelay{}, nil, worker.Config{
-		Now:      clk.now,
-		WorkerID: "bench",
+	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
+		Now:          clk.now,
+		ParseEnqueue: broker.ParseEnqueue,
+		WorkerID:     "bench",
 	})
 
 	ctx := b.Context()
@@ -80,21 +81,22 @@ func BenchmarkProcessSuccess(b *testing.B) {
 	}
 }
 
-func TestHOP16W2DelayBuckets(t *testing.T) {
+func TestDelayBucketRouting(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persist.NewMemory(clk.now, 30*time.Second)
+	st := persistmem.New(clk.now, 30*time.Second)
 	httpStub := &seqHTTP{codes: []int{http.StatusInternalServerError, http.StatusInternalServerError, http.StatusOK}}
-	wkr := worker.New(st, httpStub, &stubAux{}, &stubRelay{}, nil, worker.Config{
-		Now:      clk.now,
-		WorkerID: "w2",
+	wkr := worker.New(st, httpStub, nil, &stubAux{}, nil, worker.Config{
+		Now:          clk.now,
+		ParseEnqueue: broker.ParseEnqueue,
+		WorkerID:     "w2",
 	})
 	err := st.Insert(t.Context(), enqueue.Record{
 		Payload:     []byte(`{"n":1}`),
 		ID:          testJobID,
 		Target:      testTarget,
-		ProducerKey: "hop16-w2",
+		ProducerKey: "delay-buckets",
 		RequestHash: testHash,
 		Type:        domain.TypeHTTPPost,
 		MaxAttempts: 5,
@@ -108,31 +110,49 @@ func TestHOP16W2DelayBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = wkr.Process(t.Context(), &memDelivery{body: body})
+	d1 := &memDelivery{body: body}
+	err = wkr.Process(t.Context(), d1)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !d1.acked.Load() {
+		t.Fatalf("process #1 err=%v acked=%v", err, d1.acked.Load())
 	}
 
 	pending, err := st.ListPending(t.Context(), 8)
-	if err != nil || len(pending) != 1 || pending[0].Queue != "jobs.delay.1s" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pending) != 1 || pending[0].Queue != "jobs.delay.1s" {
 		t.Fatalf("after 500 #1 pending=%+v err=%v", pending, err)
 	}
 
 	clk.add(time.Second)
-	err = wkr.Process(t.Context(), &memDelivery{body: body})
+	d2 := &memDelivery{body: body}
+	err = wkr.Process(t.Context(), d2)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !d2.acked.Load() {
+		t.Fatalf("process #2 err=%v acked=%v", err, d2.acked.Load())
 	}
 
 	pending, err = st.ListPending(t.Context(), 8)
-	if err != nil || len(pending) != 1 || pending[0].Queue != "jobs.delay.2s" {
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(pending) != 1 || pending[0].Queue != "jobs.delay.2s" {
 		t.Fatalf("after 500 #2 pending=%+v err=%v", pending, err)
 	}
 
 	clk.add(2 * time.Second)
-	err = wkr.Process(t.Context(), &memDelivery{body: body})
+	d3 := &memDelivery{body: body}
+	err = wkr.Process(t.Context(), d3)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !d3.acked.Load() {
+		t.Fatalf("process #3 err=%v acked=%v", err, d3.acked.Load())
 	}
 
 	got := getJob(t, st)
@@ -141,18 +161,25 @@ func TestHOP16W2DelayBuckets(t *testing.T) {
 	}
 }
 
-func TestHOP16W3RSS(t *testing.T) { //nolint:paralleltest // process-wide VmRSS; must not share the binary
-	if os.Getenv("HOP16_W3") != "1" {
-		t.Skip("HOP16_W3 not set")
+func TestWorkerRSSBudgetATBENCH02(t *testing.T) { //nolint:paralleltest // process-wide VmRSS; must not share the binary
+	if os.Getenv("HOPPER_TEST_RSS") != "1" {
+		t.Skip("HOPPER_TEST_RSS not set")
 	}
 
+	const (
+		workerMemLimitKiB = 256 * 1024
+		rssBudgetPercent  = 80
+		maxRSSBudgetKiB   = workerMemLimitKiB * rssBudgetPercent / 100
+	)
+
 	clk := newClock()
-	st := persist.NewMemory(clk.now, 30*time.Second)
+	st := persistmem.New(clk.now, 30*time.Second)
 
 	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := worker.New(st, httpStub, &stubAux{}, &stubRelay{}, nil, worker.Config{
-		Now:      clk.now,
-		WorkerID: "w3",
+	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
+		Now:          clk.now,
+		ParseEnqueue: broker.ParseEnqueue,
+		WorkerID:     "w3",
 	})
 
 	ctx := t.Context()
@@ -194,9 +221,14 @@ func TestHOP16W3RSS(t *testing.T) { //nolint:paralleltest // process-wide VmRSS;
 	runtime.GC()
 	final := readRSS(t)
 	rss = append(rss, final)
-	t.Logf("w3 rss_kib=%v final_kib=%d jobs=%d posts=%d", rss, final, jobs, httpStub.n.Load())
+	t.Logf("w3 rss_kib=%v final_kib=%d budget_kib=%d jobs=%d posts=%d",
+		rss, final, maxRSSBudgetKiB, jobs, httpStub.n.Load())
 	if httpStub.n.Load() != jobs {
 		t.Fatalf("posts=%d want %d", httpStub.n.Load(), jobs)
+	}
+
+	if final >= maxRSSBudgetKiB {
+		t.Fatalf("final VmRSS %d KiB >= 80%% budget %d KiB (AT-BENCH-02)", final, maxRSSBudgetKiB)
 	}
 }
 

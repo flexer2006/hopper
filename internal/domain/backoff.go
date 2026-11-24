@@ -45,3 +45,19 @@ func isClassicDelay(seconds int) bool {
 
 	return seconds&(seconds-1) == 0
 }
+
+func DelayBuckets() []int {
+	return []int{1, 2, 4, 8, 16, 32, 60}
+}
+
+func DelayQueues() []string {
+	buckets := DelayBuckets()
+	out := make([]string, len(buckets))
+
+	for idx, seconds := range buckets {
+		queue, _ := DelayQueue(seconds)
+		out[idx] = queue
+	}
+
+	return out
+}

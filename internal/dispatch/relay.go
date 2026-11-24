@@ -27,11 +27,11 @@ type Relay struct {
 type StartStop struct{ Start, Stop func(context.Context) error }
 
 const (
-	DefaultInterval = 2 * time.Second
-	DefaultHealing  = 30 * time.Second
-	DefaultLease    = 5 * time.Second
-	DefaultLimit    = 64
-	maxLimit        = 256
+	DefaultInterval          = 2 * time.Second
+	DefaultHealing           = 30 * time.Second
+	DefaultLeaseScanInterval = 5 * time.Second
+	DefaultLimit             = 64
+	maxLimit                 = 256
 )
 
 func NewRelay(jobs Jobs, pub Publisher, cfg Config, log *zap.Logger) *Relay {
@@ -44,7 +44,7 @@ func NewRelay(jobs Jobs, pub Publisher, cfg Config, log *zap.Logger) *Relay {
 	}
 
 	if cfg.Lease <= 0 {
-		cfg.Lease = DefaultLease
+		cfg.Lease = DefaultLeaseScanInterval
 	}
 
 	if log == nil {
@@ -119,19 +119,18 @@ func clampLimit(limit int) int {
 	return limit
 }
 
-func (r *Relay) Tick(ctx context.Context) error {
-	err := r.relayPending(ctx)
-	if err != nil {
-		return err
-	}
+func (r *Relay) TickPending(ctx context.Context) error {
+	return r.relayPending(ctx)
+}
 
+func (r *Relay) TickHealing(ctx context.Context) error {
 	return r.healPublished(ctx)
 }
 
 func (r *Relay) Publish(ctx context.Context, in Intent) error {
-	err := r.publishOne(ctx, in)
+	err := r.publishOne(ctx, &in)
 	if err != nil {
-		r.logIntent("sync publish", in, err)
+		r.logIntent("sync publish", &in, err)
 	}
 
 	return err
@@ -163,9 +162,9 @@ func (r *Relay) relayPending(ctx context.Context) error {
 	}
 
 	for i := range items {
-		pubErr := r.publishOne(ctx, items[i])
+		pubErr := r.publishOne(ctx, &items[i])
 		if pubErr != nil {
-			r.logIntent("relay publish", items[i], pubErr)
+			r.logIntent("relay publish", &items[i], pubErr)
 		}
 	}
 
@@ -185,21 +184,21 @@ func (r *Relay) healPublished(ctx context.Context) error {
 		}
 
 		if healErr != nil {
-			r.logIntent("relay heal", items[i], healErr)
+			r.logIntent("relay heal", &items[i], healErr)
 
 			continue
 		}
 
-		pubErr := r.publishOne(ctx, next)
+		pubErr := r.publishOne(ctx, &next)
 		if pubErr != nil {
-			r.logIntent("relay heal publish", next, pubErr)
+			r.logIntent("relay heal publish", &next, pubErr)
 		}
 	}
 
 	return nil
 }
 
-func (r *Relay) publishOne(ctx context.Context, in Intent) error {
+func (r *Relay) publishOne(ctx context.Context, in *Intent) error {
 	target, err := r.prepare(ctx, in)
 	if skipIntent(err) {
 		return nil
@@ -209,20 +208,37 @@ func (r *Relay) publishOne(ctx context.Context, in Intent) error {
 		return err
 	}
 
-	pubErr := r.pub.PublishJob(ctx, target.Queue, target.ID)
+	pubErr := r.publishIntent(ctx, &target)
 	if pubErr != nil {
 		return pubErr
 	}
 
-	return r.jobs.MarkPublished(ctx, target.ID, target.Generation)
+	markErr := r.jobs.MarkPublished(ctx, target.ID, target.Generation)
+	if skipIntent(markErr) {
+		return nil
+	}
+
+	return markErr
 }
 
-func (r *Relay) prepare(ctx context.Context, in Intent) (Intent, error) {
+func (r *Relay) publishIntent(ctx context.Context, target *Intent) error {
+	if target.Kind == IntentDLQ {
+		return r.pub.PublishKnownDLQ(ctx, target.ID, target.Cycle, target.Reason)
+	}
+
+	return r.pub.PublishJob(ctx, target.Queue, target.ID)
+}
+
+func (r *Relay) prepare(ctx context.Context, in *Intent) (Intent, error) {
 	if in.Kind != IntentRetry {
-		return in, nil
+		return *in, nil
 	}
 
 	next, err := r.jobs.PromoteDueRetry(ctx, in.ID, in.Generation)
+	if errors.Is(err, ErrRetryNotDue) {
+		return *in, nil
+	}
+
 	if err != nil {
 		return Intent{}, err
 	}
@@ -234,7 +250,7 @@ func skipIntent(err error) bool {
 	return errors.Is(err, ErrStaleGeneration) || errors.Is(err, ErrNotFound)
 }
 
-func (r *Relay) logIntent(msg string, in Intent, err error) {
+func (r *Relay) logIntent(msg string, in *Intent, err error) {
 	r.log.Warn(msg,
 		zap.String("job_id", in.ID),
 		zap.Int("generation", in.Generation),

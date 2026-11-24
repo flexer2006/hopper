@@ -7,7 +7,7 @@ import (
 )
 
 func BenchmarkAdmitTargetHostname(b *testing.B) {
-	const raw = "https://example.invalid/hop16"
+	const raw = "https://example.invalid/webhook"
 	b.ReportAllocs()
 	for b.Loop() {
 		_, err := domain.AdmitTarget(raw)

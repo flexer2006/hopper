@@ -42,9 +42,8 @@ func mustRunning(t *testing.T, maxAttempts int) *domain.Job {
 	t.Helper()
 
 	job := mustQueued(t, maxAttempts)
-	if err := job.Claim(); err != nil {
-		t.Fatalf("Claim() err = %v", err)
-	}
+	job.Status = domain.StatusRunning
+	job.DeliveryStarts = 1
 
 	return job
 }
@@ -52,12 +51,14 @@ func mustRunning(t *testing.T, maxAttempts int) *domain.Job {
 func TestNewJobDefaultsAndRejects(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name    string
-		params  domain.NewParams
+	tests := [...]struct {
+		params domain.NewParams
+		name   string
+
 		wantErr error
-		wantMax int
+
 		wantTyp domain.JobType
+		wantMax int
 	}{
 		{
 			name: "defaults type and max_attempts",
@@ -152,151 +153,6 @@ func TestNewJobDefaultsAndRejects(t *testing.T) {
 	}
 }
 
-func TestClaimReleaseAndDeliveryCap(t *testing.T) {
-	t.Parallel()
-
-	t.Run("claim queued", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustQueued(t, 2)
-		if err := job.Claim(); err != nil {
-			t.Fatalf("Claim() err = %v", err)
-		}
-
-		if job.Status != domain.StatusRunning {
-			t.Fatalf("Status = %s, want running", job.Status)
-		}
-
-		if job.DeliveryStarts != 1 || job.AttemptNumber() != 1 {
-			t.Fatalf("starts=%d attempt=%d", job.DeliveryStarts, job.AttemptNumber())
-		}
-	})
-
-	t.Run("claim from running", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		if err := job.Claim(); !errors.Is(err, domain.ErrIllegalTransition) {
-			t.Fatalf("Claim() err = %v, want ErrIllegalTransition", err)
-		}
-	})
-
-	t.Run("claim from terminal", func(t *testing.T) {
-		t.Parallel()
-
-		for _, status := range []domain.Status{domain.StatusSucceeded, domain.StatusDead} {
-			job := mustQueued(t, 2)
-			job.Status = status
-			if err := job.Claim(); !errors.Is(err, domain.ErrIllegalTransition) {
-				t.Fatalf("Claim() from %s err = %v, want ErrIllegalTransition", status, err)
-			}
-		}
-	})
-
-	t.Run("release lease", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		if err := job.ReleaseLease(); err != nil {
-			t.Fatalf("ReleaseLease() err = %v", err)
-		}
-
-		if job.Status != domain.StatusQueued {
-			t.Fatalf("Status = %s, want queued", job.Status)
-		}
-
-		if job.AttemptsDone != 0 {
-			t.Fatalf("AttemptsDone = %d, want 0", job.AttemptsDone)
-		}
-
-		if job.DeliveryStarts != 1 {
-			t.Fatalf("DeliveryStarts = %d, want 1 (release must not reset starts)", job.DeliveryStarts)
-		}
-	})
-
-	t.Run("release from queued", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustQueued(t, 2)
-		if err := job.ReleaseLease(); !errors.Is(err, domain.ErrIllegalTransition) {
-			t.Fatalf("ReleaseLease() err = %v, want ErrIllegalTransition", err)
-		}
-	})
-
-	t.Run("delivery_starts cap", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustQueued(t, 1)
-		job.DeliveryStarts = job.DeliveryStartsCap()
-		if err := job.Claim(); !errors.Is(err, domain.ErrDeliveryCap) {
-			t.Fatalf("Claim() err = %v, want ErrDeliveryCap", err)
-		}
-
-		if job.Status != domain.StatusDead {
-			t.Fatalf("Status = %s, want dead", job.Status)
-		}
-	})
-}
-
-func TestReplayKeepsAttempts(t *testing.T) {
-	t.Parallel()
-
-	job := mustRunning(t, 1)
-	route, err := job.RecordFailure(&domain.Attempt{
-		Error:      failureText,
-		StatusCode: http.StatusNotFound,
-	})
-	if err != nil {
-		t.Fatalf("RecordFailure() err = %v", err)
-	}
-
-	if route.Queue != domain.QueueDLQ || job.Status != domain.StatusDead {
-		t.Fatalf("route=%+v status=%s, want dlq/dead", route, job.Status)
-	}
-
-	history := len(job.Attempts)
-	if replayErr := job.Replay(); replayErr != nil {
-		t.Fatalf("Replay() err = %v", replayErr)
-	}
-
-	if job.Status != domain.StatusQueued {
-		t.Fatalf("Status = %s, want queued", job.Status)
-	}
-
-	if job.Cycle != 1 || job.AttemptsDone != 0 || job.DeliveryStarts != 0 || job.ReplayCount != 1 {
-		t.Fatalf("replay counters: cycle=%d done=%d starts=%d replay=%d",
-			job.Cycle, job.AttemptsDone, job.DeliveryStarts, job.ReplayCount)
-	}
-
-	if len(job.Attempts) != history {
-		t.Fatalf("attempts len = %d, want %d (DL-08 retain)", len(job.Attempts), history)
-	}
-}
-
-func TestReplayRejects(t *testing.T) {
-	t.Parallel()
-
-	t.Run("not dead", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustQueued(t, 1)
-		if err := job.Replay(); !errors.Is(err, domain.ErrReplayNotDead) {
-			t.Fatalf("Replay() err = %v, want ErrReplayNotDead", err)
-		}
-	})
-
-	t.Run("cap", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustQueued(t, 1)
-		job.Status = domain.StatusDead
-		job.ReplayCount = domain.ReplayCap
-		if err := job.Replay(); !errors.Is(err, domain.ErrReplayCap) {
-			t.Fatalf("Replay() err = %v, want ErrReplayCap", err)
-		}
-	})
-}
-
 func TestAssertHTTPAllowed(t *testing.T) {
 	t.Parallel()
 
@@ -344,7 +200,7 @@ func TestAssertHTTPAllowed(t *testing.T) {
 		t.Parallel()
 
 		job := mustQueued(t, 1)
-		statuses := []domain.Status{domain.StatusQueued, domain.StatusSucceeded, domain.StatusDead}
+		statuses := [...]domain.Status{domain.StatusQueued, domain.StatusSucceeded, domain.StatusDead}
 		for _, status := range statuses {
 			job.Status = status
 			if err := job.AssertHTTPAllowed(); !errors.Is(err, domain.ErrHTTPForbidden) {
@@ -408,55 +264,54 @@ func TestRecordSuccess(t *testing.T) {
 		}
 	})
 
-	t.Run("from queued", func(t *testing.T) {
-		t.Parallel()
+	for _, tc := range [...]struct {
+		name string
 
-		job := mustQueued(t, 2)
-		err := job.RecordSuccess(&domain.Attempt{StatusCode: http.StatusOK})
-		if !errors.Is(err, domain.ErrIllegalTransition) {
-			t.Fatalf("RecordSuccess() err = %v, want ErrIllegalTransition", err)
-		}
-	})
+		wantErr error
+		build   func(t *testing.T) *domain.Job
+		attempt *domain.Attempt
+	}{
+		{
+			name:    "from queued",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustQueued(t, 2) },
+			attempt: &domain.Attempt{StatusCode: http.StatusOK},
+			wantErr: domain.ErrIllegalTransition,
+		},
+		{
+			name:    "non 2xx",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{StatusCode: http.StatusNotFound},
+			wantErr: domain.ErrInvalidAttempt,
+		},
+		{
+			name:    "invalid status",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{StatusCode: 0},
+			wantErr: domain.ErrInvalidHTTPStatus,
+		},
+		{
+			name:    "nil row",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: nil,
+			wantErr: domain.ErrInvalidAttempt,
+		},
+		{
+			name:    "negative duration",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{StatusCode: http.StatusOK, DurationMS: -1},
+			wantErr: domain.ErrInvalidAttempt,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("non 2xx", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		err := job.RecordSuccess(&domain.Attempt{StatusCode: http.StatusNotFound})
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordSuccess() err = %v, want ErrInvalidAttempt", err)
-		}
-	})
-
-	t.Run("invalid status", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		err := job.RecordSuccess(&domain.Attempt{StatusCode: 0})
-		if !errors.Is(err, domain.ErrInvalidHTTPStatus) {
-			t.Fatalf("RecordSuccess() err = %v, want ErrInvalidHTTPStatus", err)
-		}
-	})
-
-	t.Run("nil row", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		err := job.RecordSuccess(nil)
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordSuccess(nil) err = %v, want ErrInvalidAttempt", err)
-		}
-	})
-
-	t.Run("negative duration", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		err := job.RecordSuccess(&domain.Attempt{StatusCode: http.StatusOK, DurationMS: -1})
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordSuccess() err = %v, want ErrInvalidAttempt", err)
-		}
-	})
+			job := tc.build(t)
+			err := job.RecordSuccess(tc.attempt)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("RecordSuccess() err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
 }
 
 func TestRecordFailureHTTPRoutes(t *testing.T) {
@@ -499,9 +354,8 @@ func TestRecordFailureHTTPRoutes(t *testing.T) {
 			t.Fatalf("first route=%+v status=%s", first, job.Status)
 		}
 
-		if claimErr := job.Claim(); claimErr != nil {
-			t.Fatalf("Claim() err = %v", claimErr)
-		}
+		job.Status = domain.StatusRunning
+		job.DeliveryStarts++
 
 		second, secondErr := job.RecordFailure(&domain.Attempt{
 			Error:      failureText,
@@ -549,9 +403,8 @@ func TestRecordFailureHTTPRoutes(t *testing.T) {
 			t.Fatalf("first route=%+v, want 1s delay", first)
 		}
 
-		if claimErr := job.Claim(); claimErr != nil {
-			t.Fatalf("Claim() err = %v", claimErr)
-		}
+		job.Status = domain.StatusRunning
+		job.DeliveryStarts++
 
 		second, secondErr := job.RecordFailure(&domain.Attempt{
 			Error:      failureText,
@@ -566,59 +419,60 @@ func TestRecordFailureHTTPRoutes(t *testing.T) {
 		}
 	})
 
-	t.Run("from queued", func(t *testing.T) {
-		t.Parallel()
+	for _, tc := range [...]struct {
+		name string
 
-		job := mustQueued(t, 2)
-		_, err := job.RecordFailure(&domain.Attempt{Error: failureText, StatusCode: http.StatusNotFound})
-		if !errors.Is(err, domain.ErrIllegalTransition) {
-			t.Fatalf("RecordFailure() err = %v, want ErrIllegalTransition", err)
-		}
-	})
+		wantErr error
+		build   func(t *testing.T) *domain.Job
+		attempt *domain.Attempt
+	}{
+		{
+			name:    "from queued",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustQueued(t, 2) },
+			attempt: &domain.Attempt{Error: failureText, StatusCode: http.StatusNotFound},
+			wantErr: domain.ErrIllegalTransition,
+		},
+		{
+			name:    "success outcome rejected",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{Error: failureText, Outcome: domain.OutcomeSuccess, StatusCode: http.StatusNotFound},
+			wantErr: domain.ErrInvalidAttempt,
+		},
+		{
+			name:    "2xx as failure",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{Error: failureText, StatusCode: http.StatusOK},
+			wantErr: domain.ErrInvalidAttempt,
+		},
+		{
+			name:    "empty error",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{StatusCode: http.StatusNotFound},
+			wantErr: domain.ErrInvalidAttempt,
+		},
+		{
+			name:    "unknown class",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{Error: failureText, FailureClass: "bogus"},
+			wantErr: domain.ErrInvalidAttempt,
+		},
+		{
+			name:    "invalid http status",
+			build:   func(t *testing.T) *domain.Job { t.Helper(); return mustRunning(t, 2) },
+			attempt: &domain.Attempt{Error: failureText, StatusCode: 99},
+			wantErr: domain.ErrInvalidHTTPStatus,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("success outcome rejected", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		_, err := job.RecordFailure(&domain.Attempt{
-			Error:      failureText,
-			Outcome:    domain.OutcomeSuccess,
-			StatusCode: http.StatusNotFound,
+			job := tc.build(t)
+			_, err := job.RecordFailure(tc.attempt)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("RecordFailure() err = %v, want %v", err, tc.wantErr)
+			}
 		})
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordFailure() err = %v, want ErrInvalidAttempt", err)
-		}
-	})
-
-	t.Run("2xx as failure", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		_, err := job.RecordFailure(&domain.Attempt{Error: failureText, StatusCode: http.StatusOK})
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordFailure() err = %v, want ErrInvalidAttempt", err)
-		}
-	})
-
-	t.Run("empty error", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		_, err := job.RecordFailure(&domain.Attempt{StatusCode: http.StatusNotFound})
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordFailure() err = %v, want ErrInvalidAttempt", err)
-		}
-	})
-
-	t.Run("unknown class", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		_, err := job.RecordFailure(&domain.Attempt{Error: failureText, FailureClass: "bogus"})
-		if !errors.Is(err, domain.ErrInvalidAttempt) {
-			t.Fatalf("RecordFailure() err = %v, want ErrInvalidAttempt", err)
-		}
-	})
+	}
 
 	t.Run("invalid backoff n", func(t *testing.T) {
 		t.Parallel()
@@ -654,16 +508,6 @@ func TestRecordFailureHTTPRoutes(t *testing.T) {
 		got := job.Attempts[0].Error
 		if utf8.RuneCountInString(got) != 1024 {
 			t.Fatalf("error runes = %d, want 1024", utf8.RuneCountInString(got))
-		}
-	})
-
-	t.Run("invalid http status", func(t *testing.T) {
-		t.Parallel()
-
-		job := mustRunning(t, 2)
-		_, err := job.RecordFailure(&domain.Attempt{Error: failureText, StatusCode: 99})
-		if !errors.Is(err, domain.ErrInvalidHTTPStatus) {
-			t.Fatalf("RecordFailure() err = %v, want ErrInvalidHTTPStatus", err)
 		}
 	})
 

@@ -26,7 +26,7 @@ func SetPrefetchCount(channel qosChannel, count int) error {
 
 	err := channel.Qos(count, prefetchSizeBytes, false)
 	if err != nil {
-		return err
+		return fmt.Errorf("qos: %w", err)
 	}
 
 	return nil
@@ -35,7 +35,7 @@ func SetPrefetchCount(channel qosChannel, count int) error {
 func Declare(channel topologyChannel) error {
 	err := channel.ExchangeDeclare(ExchangeDelayDLX, exchangeKindDirect, true, false, false, false, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("exchange declare %s: %w", ExchangeDelayDLX, err)
 	}
 
 	err = declareBoundQueue(channel, QueueJobs, nil)
@@ -50,21 +50,12 @@ func Declare(channel topologyChannel) error {
 
 	err = channel.QueueBind(QueueJobs, RoutingKeyJobs, ExchangeDelayDLX, false, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("queue bind %s: %w", QueueJobs, err)
 	}
 
-	buckets, err := delayBuckets()
-	if err != nil {
-		return err
-	}
-
-	for _, seconds := range buckets {
-		name, delayErr := domain.DelayQueue(seconds)
-		if delayErr != nil {
-			return delayErr
-		}
-
-		err = declareBoundQueue(channel, name, DelayQueueArgs(seconds))
+	buckets := domain.DelayBuckets()
+	for idx, name := range domain.DelayQueues() {
+		err = declareBoundQueue(channel, name, DelayQueueArgs(buckets[idx]))
 		if err != nil {
 			return err
 		}
@@ -73,42 +64,30 @@ func Declare(channel topologyChannel) error {
 	return nil
 }
 
+func PreparePublisher(pub topologyChannel) error {
+	err := pub.Confirm(false)
+	if err != nil {
+		return fmt.Errorf("confirm select: %w", err)
+	}
+
+	return Declare(pub)
+}
+
 func declareBoundQueue(channel topologyChannel, name string, args amqp.Table) error {
 	err := channel.ExchangeDeclare(name, exchangeKindDirect, true, false, false, false, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("exchange declare %s: %w", name, err)
 	}
 
 	_, err = channel.QueueDeclare(name, true, false, false, false, args)
 	if err != nil {
-		return err
+		return fmt.Errorf("queue declare %s: %w", name, err)
 	}
 
-	return channel.QueueBind(name, name, name, false, nil)
-}
-
-func Prepare(pub topologyChannel, sub qosChannel) error {
-	return PrepareWithPrefetch(pub, sub, PrefetchCount)
-}
-
-func PrepareWithPrefetch(pub topologyChannel, sub qosChannel, prefetch int) error {
-	if prefetch < 1 {
-		return fmt.Errorf("invalid prefetch: %w", ErrInvalidPrefetch)
-	}
-
-	err := PreparePublisher(pub)
+	err = channel.QueueBind(name, name, name, false, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("queue bind %s: %w", name, err)
 	}
 
-	return SetPrefetchCount(sub, prefetch)
-}
-
-func PreparePublisher(pub topologyChannel) error {
-	err := pub.Confirm(false)
-	if err != nil {
-		return err
-	}
-
-	return Declare(pub)
+	return nil
 }

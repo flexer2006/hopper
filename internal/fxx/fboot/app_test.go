@@ -12,15 +12,14 @@ import (
 
 	"github.com/flexer2006/hopper/internal/fxx/fboot"
 	"github.com/flexer2006/hopper/internal/platform"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
-func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
-}
+func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
 func TestNewAppUsesPickedStopTimeoutOnValidConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "hopper.yaml")
-	body := platform.MinimalYAML(platform.ValidToken()) + "api_shutdown_timeout: 6s\n"
+	body := testutil.MinimalYAML(testutil.ValidToken()) + "api_shutdown_timeout: 6s\n"
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +56,7 @@ func TestNewAppFallsBackStopTimeoutAndSurfacesLoadError(t *testing.T) {
 		platform.APIStopTimeout,
 		fx.Options(),
 		fx.NopLogger,
-		fx.Invoke(func(*platform.Config) {}),
+		fx.Invoke(func(_ *platform.Config) {}),
 	)
 
 	if app.StopTimeout() != 12*time.Second {
@@ -66,5 +65,27 @@ func TestNewAppFallsBackStopTimeoutAndSurfacesLoadError(t *testing.T) {
 
 	if !errors.Is(app.Err(), platform.ErrConfig) {
 		t.Fatalf("app.Err() = %v, want ErrConfig", app.Err())
+	}
+}
+
+func TestNewProcessPropagatesExitCode(t *testing.T) {
+	t.Parallel()
+
+	app := fx.New(
+		fx.StartTimeout(time.Second),
+		fx.StopTimeout(time.Second),
+		fx.NopLogger,
+		fx.Invoke(func(s fx.Shutdowner) {
+			go func() {
+				if shutErr := s.Shutdown(fx.ExitCode(1)); shutErr != nil {
+					t.Error(shutErr)
+				}
+			}()
+		}),
+	)
+
+	err := platform.RunProcessWithContext(t.Context(), "test", fboot.NewProcess(app))
+	if !errors.Is(err, platform.ErrExitCode) {
+		t.Fatalf("RunProcessWithContext() = %v, want ErrExitCode", err)
 	}
 }

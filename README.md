@@ -30,6 +30,8 @@ HOPPER_CONFIG_FILE=deploy/hopper.yaml ./hopper api
 HOPPER_CONFIG_FILE=deploy/hopper.yaml ./hopper worker
 ```
 
+Any `HOPPER_*` environment variable overrides the corresponding key from `HOPPER_CONFIG_FILE` (for example `HOPPER_API_TOKEN`, `HOPPER_HTTP_ADDR`, `HOPPER_MONGO_URI`, `HOPPER_AMQP_URI`).
+
 ## HTTP API
 
 `/v1` requires `Authorization: Bearer <token>`. The per-IP rate limit runs before Bearer. `POST /v1/jobs` requires `Idempotency-Key`.

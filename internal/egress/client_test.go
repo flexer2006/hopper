@@ -275,8 +275,7 @@ func TestPostLookupDNSErrorOmitsName(t *testing.T) {
 		t.Fatalf("lookup error embeds name: %q", msg)
 	}
 
-	var dnsErr *net.DNSError
-	if !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
+	if dnsErr, ok := errors.AsType[*net.DNSError](err); !ok || !dnsErr.IsNotFound {
 		t.Fatalf("want DNSError IsNotFound, got %v", err)
 	}
 }

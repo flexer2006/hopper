@@ -11,12 +11,11 @@ import (
 )
 
 type jobDoc struct {
-	persist.JobBase
-
 	Attempts        []attemptDoc
 	DispatchHistory []dispatchDoc
 	ReplayHistory   []replayDoc
 	Payload         []byte
+	persist.JobBase //nolint:embeddedstructfieldcheck // fieldalignment requires optimal order
 }
 
 type attemptDoc struct {

@@ -5,7 +5,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -346,7 +346,7 @@ func waitJobStatus(t *testing.T, h http.Handler, id, want string) map[string]any
 		res := doHandlerReq(t, h, http.MethodGet, "/v1/jobs/"+id, "", nil)
 		if res.status == http.StatusOK {
 			var doc map[string]any
-			if err := json.Unmarshal(res.body, &doc); err == nil && doc["status"] == want {
+			if err := jsonv2.Unmarshal(res.body, &doc); err == nil && doc["status"] == want {
 				return doc
 			}
 		}

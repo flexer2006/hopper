@@ -12,15 +12,22 @@ import (
 )
 
 type exchangeCall struct {
-	name, kind                            string
-	args                                  amqp.Table
-	durable, autoDelete, internal, noWait bool
+	args       amqp.Table
+	name       string
+	kind       string
+	durable    bool
+	autoDelete bool
+	internal   bool
+	noWait     bool
 }
 
 type queueCall struct {
-	name                                   string
-	args                                   amqp.Table
-	durable, autoDelete, exclusive, noWait bool
+	args       amqp.Table
+	name       string
+	durable    bool
+	autoDelete bool
+	exclusive  bool
+	noWait     bool
 }
 
 type bindCall struct {
@@ -29,12 +36,19 @@ type bindCall struct {
 }
 
 type fakeTopo struct {
-	exchanges                                          []exchangeCall
-	queues                                             []queueCall
-	binds                                              []bindCall
-	confirmErr, exchangeErr, bindErr, qosErr, queueErr error
-	qosCount, qosSize                                  int
-	qosGlobal, confirmed, confirmWait                  bool
+	qosErr      error
+	confirmErr  error
+	exchangeErr error
+	bindErr     error
+	queueErr    error
+	queues      []queueCall
+	binds       []bindCall
+	exchanges   []exchangeCall
+	qosCount    int
+	qosSize     int
+	qosGlobal   bool
+	confirmed   bool
+	confirmWait bool
 }
 
 func (fake *fakeTopo) Confirm(noWait bool) error {
@@ -264,8 +278,8 @@ func TestPrepareErrorPaths(t *testing.T) {
 	t.Parallel()
 
 	cases := [...]struct {
-		name string
 		make func(err error) *fakeTopo
+		name string
 	}{
 		{name: "confirm", make: func(err error) *fakeTopo { return &fakeTopo{confirmErr: err} }},
 		{name: "exchange", make: func(err error) *fakeTopo { return &fakeTopo{exchangeErr: err} }},
@@ -383,9 +397,9 @@ func TestDeclareAndPublisherErrorPaths(t *testing.T) {
 	t.Parallel()
 
 	cases := [...]struct {
-		name      string
 		make      func(err error) *fakeTopo
 		run       func(*fakeTopo) error
+		name      string
 		checkExch bool
 	}{
 		{

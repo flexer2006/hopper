@@ -2,21 +2,26 @@ package query
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"time"
 
 	"github.com/flexer2006/hopper/internal/domain"
 )
 
 type Job struct {
-	CreatedAt, UpdatedAt                          time.Time
-	Payload                                       json.RawMessage
-	Attempts                                      []Attempt
-	ReplayHistory                                 []ReplayEvent
-	ID, Target                                    string
-	Type                                          domain.JobType
-	Status                                        domain.Status
-	Cycle, AttemptsDone, MaxAttempts, ReplayCount int
+	UpdatedAt     time.Time
+	CreatedAt     time.Time
+	Target        string
+	Status        domain.Status
+	Type          domain.JobType
+	ID            string
+	Attempts      []Attempt
+	ReplayHistory []ReplayEvent
+	Payload       jsontext.Value
+	Cycle         int
+	AttemptsDone  int
+	MaxAttempts   int
+	ReplayCount   int
 }
 
 type Attempt struct {

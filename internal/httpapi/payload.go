@@ -2,7 +2,7 @@ package httpapi
 
 import (
 	"bytes"
-	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 )
 
@@ -12,7 +12,7 @@ var (
 	errPayloadTooLarge = errors.New("payload too large")
 )
 
-func boundPayload(raw json.RawMessage, limit int) ([]byte, error) {
+func boundPayload(raw jsontext.Value, limit int) ([]byte, error) {
 	trim := bytes.TrimSpace(raw)
 	if len(trim) == 0 || trim[0] != '{' {
 		return nil, errJSONSyntax
@@ -22,7 +22,7 @@ func boundPayload(raw json.RawMessage, limit int) ([]byte, error) {
 		return nil, errPayloadTooLarge
 	}
 
-	if !json.Valid(trim) {
+	if !jsontext.Value(trim).IsValid() {
 		return nil, errJSONSyntax
 	}
 

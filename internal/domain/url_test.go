@@ -16,9 +16,9 @@ func TestParseTarget(t *testing.T) {
 	oversize := "https://example.com/" + strings.Repeat("x", domain.MaxTargetRunes)
 
 	tests := [...]struct {
+		wantErr error
 		name    string
 		raw     string
-		wantErr error
 	}{
 		{name: "https", raw: "https://example.com/hook"},
 		{name: "http", raw: "http://example.com/hook"},
@@ -129,10 +129,9 @@ func TestAttemptValidate(t *testing.T) {
 	t.Parallel()
 
 	tests := [...]struct {
-		row  domain.Attempt
-		name string
-
 		wantErr error
+		name    string
+		row     domain.Attempt
 	}{
 		{
 			name: "success",

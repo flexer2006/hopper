@@ -37,8 +37,8 @@ type confirmResult struct {
 
 type Publisher struct {
 	publish publishFunc
-	timeout time.Duration
 	sem     chan struct{}
+	timeout time.Duration
 }
 
 func PublishConfirmed(

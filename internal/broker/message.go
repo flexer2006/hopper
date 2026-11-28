@@ -3,8 +3,6 @@ package broker
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"fmt"
 
@@ -16,12 +14,12 @@ type EnqueueMessage struct {
 }
 
 type DLQMessage struct {
-	At         string `json:"at,omitempty"`
-	BodySHA256 string `json:"body_sha256,omitempty"`
-	JobID      string `json:"job_id,omitempty"`
+	BodySize   *int   `json:"body_size,omitzero"`
+	Cycle      *int   `json:"cycle,omitzero"`
+	At         string `json:"at,omitzero"`
+	BodySHA256 string `json:"body_sha256,omitzero"`
+	JobID      string `json:"job_id,omitzero"`
 	Reason     string `json:"reason"`
-	BodySize   *int   `json:"body_size,omitempty"`
-	Cycle      *int   `json:"cycle,omitempty"`
 }
 
 func MarshalEnqueue(jobID string) ([]byte, error) {
@@ -29,7 +27,7 @@ func MarshalEnqueue(jobID string) ([]byte, error) {
 		return nil, ErrInvalidJobID
 	}
 
-	body, err := json.Marshal(EnqueueMessage{JobID: jobID})
+	body, err := jsonv2.Marshal(EnqueueMessage{JobID: jobID})
 	if err != nil {
 		return nil, fmt.Errorf("marshal enqueue: %w", err)
 	}
@@ -40,14 +38,7 @@ func MarshalEnqueue(jobID string) ([]byte, error) {
 func ParseEnqueue(body []byte) (string, error) {
 	var msg EnqueueMessage
 
-	err := jsonv2.Unmarshal(
-		body,
-		&msg,
-		json.DefaultOptionsV1(),
-		jsonv2.RejectUnknownMembers(true),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
+	err := jsonv2.Unmarshal(body, &msg, jsonv2.RejectUnknownMembers(true))
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidEnqueue, err)
 	}
@@ -70,7 +61,7 @@ func MarshalKnownDLQ(jobID string, cycle int, reason string) ([]byte, error) {
 
 	cycleVal := cycle
 
-	body, err := json.Marshal(DLQMessage{
+	body, err := jsonv2.Marshal(DLQMessage{
 		At:         "",
 		BodySHA256: "",
 		JobID:      jobID,
@@ -90,7 +81,7 @@ func MarshalGhostDLQ(jobID string) ([]byte, error) {
 		return nil, ErrInvalidJobID
 	}
 
-	body, err := json.Marshal(DLQMessage{
+	body, err := jsonv2.Marshal(DLQMessage{
 		At:         "",
 		BodySHA256: "",
 		JobID:      jobID,
@@ -113,7 +104,7 @@ func MarshalMalformedDLQ(raw []byte) ([]byte, error) {
 
 	hex.Encode(hexBuf[:], sum[:])
 
-	body, err := json.Marshal(DLQMessage{
+	body, err := jsonv2.Marshal(DLQMessage{
 		At:         "",
 		BodySHA256: string(hexBuf[:]),
 		JobID:      "",
@@ -131,14 +122,7 @@ func MarshalMalformedDLQ(raw []byte) ([]byte, error) {
 func ParseDLQ(body []byte) (DLQMessage, error) {
 	var msg DLQMessage
 
-	err := jsonv2.Unmarshal(
-		body,
-		&msg,
-		json.DefaultOptionsV1(),
-		jsonv2.RejectUnknownMembers(true),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
+	err := jsonv2.Unmarshal(body, &msg, jsonv2.RejectUnknownMembers(true))
 	if err != nil {
 		return DLQMessage{}, fmt.Errorf("%w: %w", ErrInvalidDLQ, err)
 	}

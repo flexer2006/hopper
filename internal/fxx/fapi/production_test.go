@@ -30,7 +30,6 @@ import (
 type ports struct {
 	fx.In
 
-	Checks    []httpapi.Checker `group:"health"`
 	Jobs      dispatch.Jobs
 	Enqueue   enqueue.Store
 	Query     query.Store
@@ -40,6 +39,7 @@ type ports struct {
 	QrySvc    *query.Service
 	RplSvc    *replay.Service
 	Holder    *relayHolder
+	Checks    []httpapi.Checker `group:"health"`
 }
 
 const (

@@ -5,7 +5,7 @@ package integration_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -156,7 +156,7 @@ func healthzUp(ctx context.Context, client *http.Client) bool {
 
 	var body map[string]any
 
-	err = json.NewDecoder(resp.Body).Decode(&body)
+	err = jsonv2.UnmarshalRead(resp.Body, &body)
 	if err != nil {
 		return false
 	}
@@ -299,7 +299,7 @@ func decodeJobID(t *testing.T, raw []byte) string {
 
 	var created map[string]any
 
-	err := json.Unmarshal(raw, &created)
+	err := jsonv2.Unmarshal(raw, &created)
 	if err != nil {
 		t.Fatal(err)
 	}

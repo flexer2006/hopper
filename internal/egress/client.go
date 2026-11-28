@@ -118,7 +118,7 @@ func (c *Client) roundTrip(
 		return deliver.HTTPResult{}, fmt.Errorf("egress request: %w", err)
 	}
 
-	req.URL.Host = net.JoinHostPort(pin.Addr().String(), strconv.Itoa(int(pin.Port())))
+	req.URL.Host = pin.String()
 	req.Host = parsed.Host
 	req.Header.Set("Idempotency-Key", domain.OutboundIdempotencyKey(in.JobID, in.Cycle, in.Attempt))
 	req.Header.Set("Content-Type", "application/json")
@@ -165,8 +165,6 @@ func (c *Client) transport(pin netip.AddrPort, serverName string) *http.Transpor
 		RootCAs:    c.roots,
 	})
 
-	want := pin.String()
-
 	return new(http.Transport{
 		Proxy:                 noProxy,
 		ForceAttemptHTTP2:     false,
@@ -175,12 +173,14 @@ func (c *Client) transport(pin netip.AddrPort, serverName string) *http.Transpor
 		TLSNextProto:          map[string]func(authority string, c *tls.Conn) http.RoundTripper{},
 		Protocols:             protos,
 		TLSClientConfig:       cfg,
-		DialContext:           c.pinDial(want),
+		DialContext:           c.pinDial(pin),
 		ResponseHeaderTimeout: c.requestTimeout(),
 	})
 }
 
-func (c *Client) pinDial(want string) func(context.Context, string, string) (net.Conn, error) {
+func (c *Client) pinDial(pin netip.AddrPort) func(context.Context, string, string) (net.Conn, error) {
+	want := pin.String()
+
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network != "tcp" && network != "tcp4" && network != "tcp6" {
 			return nil, errDialMismatch
@@ -190,18 +190,19 @@ func (c *Client) pinDial(want string) func(context.Context, string, string) (net
 			return nil, errDialMismatch
 		}
 
-		return c.dialTCP(ctx, network, addr)
+		return c.dialTCP(ctx, network, pin)
 	}
 }
 
-func (c *Client) dialTCP(ctx context.Context, network, addr string) (net.Conn, error) {
+func (c *Client) dialTCP(ctx context.Context, network string, pin netip.AddrPort) (net.Conn, error) {
 	if c.dial != nil {
-		return c.dial(ctx, network, addr)
+		return c.dial(ctx, network, pin.String())
 	}
 
-	d := net.Dialer{Timeout: dialTimeout}
+	var dialer net.Dialer
+	dialer.Timeout = dialTimeout
 
-	conn, err := d.DialContext(ctx, network, addr)
+	conn, err := dialer.DialTCP(ctx, network, netip.AddrPort{}, pin)
 	if err != nil {
 		return nil, fmt.Errorf("egress dial: %w", err)
 	}
@@ -263,8 +264,8 @@ func noProxy(_ *http.Request) (*url.URL, error) {
 }
 
 func scrubTransport(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
+	urlErr, ok := errors.AsType[*url.Error](err)
+	if ok && urlErr.Err != nil {
 		return urlErr.Err
 	}
 
@@ -272,8 +273,8 @@ func scrubTransport(err error) error {
 }
 
 func scrubLookup(err error) error {
-	var dnsErr *net.DNSError
-	if !errors.As(err, &dnsErr) {
+	dnsErr, ok := errors.AsType[*net.DNSError](err)
+	if !ok {
 		return err
 	}
 

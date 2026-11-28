@@ -112,25 +112,19 @@ func TestLiveDualScannerRecoverCAS(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-
+	wg.Go(func() {
 		tickErr := left.TickLeases(t.Context())
 		if tickErr != nil {
 			t.Error(tickErr)
 		}
-	}()
+	})
 
-	go func() {
-		defer wg.Done()
-
+	wg.Go(func() {
 		tickErr := right.TickLeases(t.Context())
 		if tickErr != nil {
 			t.Error(tickErr)
 		}
-	}()
+	})
 
 	wg.Wait()
 

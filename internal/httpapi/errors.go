@@ -1,14 +1,14 @@
 package httpapi
 
 import (
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"net/http"
 )
 
 type errorBody struct {
 	Error string `json:"error"`
 	Code  string `json:"code"`
-	ID    string `json:"id,omitempty"`
+	ID    string `json:"id,omitzero"`
 }
 
 const (
@@ -36,10 +36,7 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", contentTypeJSON)
 	w.WriteHeader(status)
 
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-
-	encErr := enc.Encode(body)
+	encErr := jsonv2.MarshalWrite(w, body)
 	if encErr != nil {
 		return
 	}

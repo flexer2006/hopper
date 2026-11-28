@@ -1,7 +1,7 @@
 package httpapi_test
 
 import (
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,7 +67,7 @@ func TestHealthzOmitsSecretsATSEC24(t *testing.T) {
 
 	var body map[string]any
 
-	err = json.Unmarshal(raw, &body)
+	err = jsonv2.Unmarshal(raw, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestReplayLogsOmitPayloadATSEC09(t *testing.T) {
 
 	var id idBody
 
-	err := json.NewDecoder(created.Body).Decode(&id)
+	err := jsonv2.UnmarshalRead(created.Body, &id)
 	if err != nil {
 		t.Fatal(err)
 	}

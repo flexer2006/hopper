@@ -1,9 +1,13 @@
 package platform_test
 
 import (
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -518,5 +522,111 @@ func TestFillRuntimeDefaults(t *testing.T) {
 
 	if cfg.PublishConfirmTimeout != 9*time.Second {
 		t.Fatalf("FillRuntimeDefaults() overwrote custom PublishConfirmTimeout = %s", cfg.PublishConfirmTimeout)
+	}
+}
+
+func TestConfigJSONMarshalOmitsSecrets(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tokenVal   = "example-value-0123456789abcdef012345"
+		mongoInput = "alpha-example-value"
+		amqpInput  = "beta-example-value"
+	)
+
+	mongoURI := fmt.Sprintf("mongodb://hopper:%s@mongo:27017/hopper?replicaSet=rs0", mongoInput)
+	amqpURI := fmt.Sprintf("amqp://hopper:%s@rabbitmq:5672/", amqpInput)
+
+	cfg := platform.Config{
+		APIToken:      tokenVal,
+		MongoURI:      mongoURI,
+		AMQPURI:       amqpURI,
+		HTTPAddr:      ":9999",
+		MongoDatabase: "hopper",
+		LogLevel:      "info",
+	}
+
+	raw, err := jsonv2.Marshal(&cfg, json.FormatDurationAsNano(true))
+	if err != nil {
+		t.Fatalf("jsonv2.Marshal() err = %v", err)
+	}
+
+	serialized := string(raw)
+	for _, hidden := range [...]string{tokenVal, mongoURI, amqpURI, mongoInput, amqpInput} {
+		if strings.Contains(serialized, hidden) {
+			t.Fatalf("jsonv2.Marshal() leaked %q in %s", hidden, serialized)
+		}
+	}
+
+	var decoded map[string]any
+	if err := jsonv2.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("jsonv2.Unmarshal() err = %v", err)
+	}
+
+	for _, forbiddenKey := range [...]string{"APIToken", "api_token", "MongoURI", "mongo_uri", "AMQPURI", "amqp_uri"} {
+		if _, exists := decoded[forbiddenKey]; exists {
+			t.Fatalf("jsonv2.Marshal() included forbidden key %q", forbiddenKey)
+		}
+	}
+
+	if decoded["http_addr"] != ":9999" || decoded["mongo_database"] != "hopper" {
+		t.Fatalf("jsonv2.Marshal() missing expected public fields: %+v", decoded)
+	}
+}
+
+func TestConfigSanitizedURIs(t *testing.T) {
+	t.Parallel()
+
+	var nilCfg *platform.Config
+	if got := nilCfg.SanitizedMongoURI(); got != "" {
+		t.Fatalf("nil.SanitizedMongoURI() = %q, want empty", got)
+	}
+
+	if got := nilCfg.SanitizedAMQPURI(); got != "" {
+		t.Fatalf("nil.SanitizedAMQPURI() = %q, want empty", got)
+	}
+
+	emptyCfg := new(platform.Config)
+	if got := emptyCfg.SanitizedMongoURI(); got != "" {
+		t.Fatalf("empty.SanitizedMongoURI() = %q, want empty", got)
+	}
+
+	if got := emptyCfg.SanitizedAMQPURI(); got != "" {
+		t.Fatalf("empty.SanitizedAMQPURI() = %q, want empty", got)
+	}
+
+	const (
+		mongoInput = "alpha-example-value"
+		amqpInput  = "beta-example-value"
+	)
+
+	validCfg := &platform.Config{
+		MongoURI: fmt.Sprintf("  mongodb://hopper:%s@mongo:27017/hopper?replicaSet=rs0  ", mongoInput),
+		AMQPURI:  fmt.Sprintf("  amqp://hopper:%s@rabbitmq:5672/  ", amqpInput),
+	}
+
+	wantMongo := fmt.Sprintf("mongodb://hopper:%s@mongo:27017/hopper?replicaSet=rs0", "xxxxx")
+	gotMongo := validCfg.SanitizedMongoURI()
+	if gotMongo != wantMongo || strings.Contains(gotMongo, mongoInput) {
+		t.Fatalf("SanitizedMongoURI() = %q, want %q", gotMongo, wantMongo)
+	}
+
+	wantAMQP := fmt.Sprintf("amqp://hopper:%s@rabbitmq:5672/", "xxxxx")
+	gotAMQP := validCfg.SanitizedAMQPURI()
+	if gotAMQP != wantAMQP || strings.Contains(gotAMQP, amqpInput) {
+		t.Fatalf("SanitizedAMQPURI() = %q, want %q", gotAMQP, wantAMQP)
+	}
+
+	invalidCfg := &platform.Config{
+		MongoURI: "://bad-mongo-url",
+		AMQPURI:  "amqp://user@\x7f",
+	}
+
+	if got := invalidCfg.SanitizedMongoURI(); got != "[INVALID_URL]" {
+		t.Fatalf("invalid SanitizedMongoURI() = %q, want [INVALID_URL]", got)
+	}
+
+	if got := invalidCfg.SanitizedAMQPURI(); got != "[INVALID_URL]" {
+		t.Fatalf("invalid SanitizedAMQPURI() = %q, want [INVALID_URL]", got)
 	}
 }

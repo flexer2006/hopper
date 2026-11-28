@@ -14,10 +14,11 @@ import (
 )
 
 type failingSyncer struct {
-	bytes.Buffer
-
 	syncErr error
+	buf     bytes.Buffer
 }
+
+func (f *failingSyncer) Write(p []byte) (int, error) { return f.buf.Write(p) }
 
 func (f *failingSyncer) Sync() error { return f.syncErr }
 

@@ -20,15 +20,14 @@ type fakeClient struct {
 }
 
 type fakeReadyClient struct {
-	fakeClient
-
-	gotModels []mongo.IndexModel
-	helloErr  error
-	indexErr  error
-	drv       driverColl
-	gotDB     string
-	gotColl   string
-	helloDoc  bson.M
+	helloErr   error
+	indexErr   error
+	drv        driverColl
+	helloDoc   bson.M
+	gotDB      string
+	gotColl    string
+	fakeClient //nolint:embeddedstructfieldcheck // fieldalignment requires optimal order
+	gotModels  []mongo.IndexModel
 }
 
 const replicaURI = "mongodb://localhost:27017/?replicaSet=rs0"
@@ -328,10 +327,9 @@ func TestOpenWithReadySeam(t *testing.T) {
 		idxFail.disconnectErr = errors.New("disc")
 
 		cases := [...]struct {
-			name string
-
 			want   error
 			client *fakeReadyClient
+			name   string
 		}{
 			{
 				name:   "ping",
@@ -413,8 +411,7 @@ func TestRedactURIErrorPreservesSentinels(t *testing.T) {
 		t.Fatalf("wrapped = %v", wrapped)
 	}
 
-	var re *redactedError
-	if !errors.As(wrapped, &re) || !errors.Is(re.Unwrap(), context.Canceled) {
+	if re, ok := errors.AsType[*redactedError](wrapped); !ok || !errors.Is(re.Unwrap(), context.Canceled) {
 		t.Fatalf("redactedError unwrap = %v", wrapped)
 	}
 }

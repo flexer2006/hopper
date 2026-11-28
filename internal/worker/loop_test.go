@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -36,10 +36,10 @@ type frozenClock struct {
 }
 
 type memDelivery struct {
-	body    []byte
 	ackErr  error
 	nackErr error
 	onAck   func()
+	body    []byte
 	acked   atomic.Bool
 	nacked  atomic.Bool
 	requeue atomic.Bool
@@ -52,16 +52,15 @@ type stubHTTP struct {
 }
 
 type stubAux struct {
-	bodies [][]byte
 	err    error
+	bodies [][]byte
 	mu     sync.Mutex
 }
 
 type recOutbox struct {
-	intents []dispatch.Intent
 	err     error
-
-	mu sync.Mutex
+	intents []dispatch.Intent
+	mu      sync.Mutex
 }
 
 type capJobs struct{}
@@ -69,8 +68,8 @@ type capJobs struct{}
 type chanSource struct{ ch chan worker.Delivery }
 
 type seqSource struct {
-	items []worker.Delivery
 	err   error
+	items []worker.Delivery
 	idx   int
 	mu    sync.Mutex
 }
@@ -321,6 +320,30 @@ func getJob(t *testing.T, st *persistmem.Store) query.Job {
 	}
 
 	return got
+}
+
+func assertCommitFailNoAck(
+	t *testing.T,
+	st *persistmem.Store,
+	clk *frozenClock,
+	httpStub *stubHTTP,
+	deliv *memDelivery,
+) {
+	t.Helper()
+
+	wkr := worker.New(&failCommit{Store: st}, httpStub, &recOutbox{}, nil, nil, worker.Config{
+		Now:          clk.now,
+		ParseEnqueue: broker.ParseEnqueue,
+		WorkerID:     "w1",
+	})
+
+	err := wkr.Process(t.Context(), deliv)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if deliv.acked.Load() {
+		t.Fatalf("err=%v acked=%v", err, deliv.acked.Load())
+	}
 }
 
 func TestProcessSuccessAcksAfterMongo(t *testing.T) {
@@ -945,19 +968,7 @@ func TestProcessCommitFailDoesNotAck(t *testing.T) {
 	deliv := &memDelivery{body: jobBody(t)}
 	failHTTP := &stubHTTP{code: http.StatusOK}
 
-	wkr := worker.New(&failCommit{Store: st}, failHTTP, &recOutbox{}, nil, nil, worker.Config{
-		Now:          clk.now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "w1",
-	})
-
-	err := wkr.Process(t.Context(), deliv)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if deliv.acked.Load() {
-		t.Fatalf("err=%v acked=%v", err, deliv.acked.Load())
-	}
+	assertCommitFailNoAck(t, st, clk, failHTTP, deliv)
 }
 
 func TestProcessCommitFailThenRecoverDuplicatesPOST(t *testing.T) {
@@ -971,19 +982,7 @@ func TestProcessCommitFailThenRecoverDuplicatesPOST(t *testing.T) {
 	httpStub := &stubHTTP{code: http.StatusOK}
 	first := &memDelivery{body: jobBody(t)}
 
-	wkr := worker.New(&failCommit{Store: st}, httpStub, &recOutbox{}, nil, nil, worker.Config{
-		Now:          clk.now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "w1",
-	})
-
-	err := wkr.Process(t.Context(), first)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if first.acked.Load() {
-		t.Fatalf("err=%v acked=%v", err, first.acked.Load())
-	}
+	assertCommitFailNoAck(t, st, clk, httpStub, first)
 
 	if httpStub.n.Load() != 1 {
 		t.Fatalf("posts = %d, want 1 before recover", httpStub.n.Load())
@@ -1052,7 +1051,7 @@ func TestProcessUnknownJSONIsMalformed(t *testing.T) {
 
 	aux := &stubAux{}
 	wkr := newWorker(t, newStore(newClock()), &stubHTTP{code: http.StatusOK}, aux, &recOutbox{}, newClock(), "w1")
-	body, err := json.Marshal(map[string]string{"job_id": testJobID, "extra": "x"})
+	body, err := jsonv2.Marshal(map[string]string{"job_id": testJobID, "extra": "x"})
 	if err != nil {
 		t.Fatal(err)
 	}

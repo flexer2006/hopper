@@ -2,13 +2,10 @@ package persist
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/json/jsontext"
-	jsonv2 "encoding/json/v2"
 	"fmt"
 	"slices"
 	"time"
-	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
@@ -20,30 +17,30 @@ import (
 
 type DispatchDoc struct {
 	CreatedAt   time.Time  `bson:"created_at"`
+	PublishedAt *time.Time `bson:"published_at,omitempty"`
+	NotBefore   *time.Time `bson:"not_before,omitempty"`
 	Intent      string     `bson:"intent"`
 	Queue       string     `bson:"queue"`
 	Status      string     `bson:"status"`
-	PublishedAt *time.Time `bson:"published_at,omitempty"`
-	NotBefore   *time.Time `bson:"not_before,omitempty"`
 	Generation  int        `bson:"generation"`
 	Cycle       int        `bson:"cycle,omitempty"`
 	Attempt     int        `bson:"attempt,omitempty"`
 }
 
 type JobBase struct {
-	Dispatch       DispatchDoc `bson:"dispatch"`
 	CreatedAt      time.Time   `bson:"created_at"`
 	UpdatedAt      time.Time   `bson:"updated_at"`
-	ID             string      `bson:"_id"` //nolint:tagliatelle // Mongo document primary key
+	NotBefore      *time.Time  `bson:"not_before,omitempty"`
+	ClaimExpiresAt *time.Time  `bson:"claim_expires_at,omitempty"`
 	Type           string      `bson:"type"`
-	Target         string      `bson:"target"`
+	ID             string      `bson:"_id"` //nolint:tagliatelle // Mongo document primary key
 	Status         string      `bson:"status"`
 	ProducerKey    string      `bson:"producer_idempotency_key"`
 	RequestHash    string      `bson:"request_hash"`
 	FenceToken     string      `bson:"fence_token,omitempty"`
 	ClaimedBy      string      `bson:"claimed_by,omitempty"`
-	NotBefore      *time.Time  `bson:"not_before,omitempty"`
-	ClaimExpiresAt *time.Time  `bson:"claim_expires_at,omitempty"`
+	Target         string      `bson:"target"`
+	Dispatch       DispatchDoc `bson:"dispatch"`
 	Cycle          int         `bson:"cycle"`
 	AttemptsDone   int         `bson:"attempts_done"`
 	DeliveryStarts int         `bson:"delivery_starts"`
@@ -52,12 +49,11 @@ type JobBase struct {
 }
 
 type jobDoc struct {
-	JobBase `bson:",inline"`
-
-	Payload         bson.RawValue `bson:"payload"`
-	Attempts        []attemptDoc  `bson:"attempts"`
-	DispatchHistory []DispatchDoc `bson:"dispatch_history,omitempty"`
-	ReplayHistory   []replayDoc   `bson:"replay_history,omitempty"`
+	Payload         bson.RawValue    `bson:"payload"`
+	Attempts        []attemptDoc     `bson:"attempts"`
+	DispatchHistory []DispatchDoc    `bson:"dispatch_history,omitempty"`
+	ReplayHistory   []replayDoc      `bson:"replay_history,omitempty"`
+	JobBase         `bson:",inline"` //nolint:embeddedstructfieldcheck // fieldalignment requires optimal order
 }
 
 type attemptDoc struct {
@@ -81,28 +77,15 @@ type replayDoc struct {
 }
 
 type PreparedInsert struct {
-	Base    JobBase
 	Payload []byte
+	Base    JobBase
 }
 
 const dlqReasonExhausted = "attempts_exhausted"
 
 func validateJSONObject(data []byte) ([]byte, error) {
 	trim := bytes.TrimSpace(data)
-	if len(trim) == 0 || trim[0] != '{' || !utf8.Valid(trim) {
-		return nil, ErrPayload
-	}
-
-	var val jsontext.Value
-
-	err := jsonv2.Unmarshal(
-		trim,
-		&val,
-		json.DefaultOptionsV1(),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
-	if err != nil {
+	if len(trim) == 0 || trim[0] != '{' || !jsontext.Value(trim).IsValid() {
 		return nil, ErrPayload
 	}
 
@@ -293,7 +276,7 @@ func (d *jobDoc) querySummary() query.Job {
 	}
 }
 
-func payloadJSON(raw bson.RawValue) (json.RawMessage, error) {
+func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
 	switch raw.Type {
 	case bson.TypeBinary:
 		_, data, ok := raw.BinaryOK()

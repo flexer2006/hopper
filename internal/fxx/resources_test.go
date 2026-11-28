@@ -88,17 +88,23 @@ func TestFilterAMQPClosed(t *testing.T) {
 func TestWaitDone(t *testing.T) {
 	t.Parallel()
 
+	release := make(chan struct{})
+
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Go(func() {
+		<-release
+	})
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 
 	if err := fxx.WaitDone(ctx, &wg); !errors.Is(err, context.DeadlineExceeded) {
+		close(release)
+		wg.Wait()
 		t.Fatalf("WaitDone(timeout) = %v, want DeadlineExceeded", err)
 	}
 
-	wg.Done()
+	close(release)
 
 	if err := fxx.WaitDone(t.Context(), &wg); err != nil {
 		t.Fatalf("WaitDone(done) = %v, want nil", err)

@@ -20,8 +20,8 @@ import (
 type stubPub struct{ err error }
 
 type recIntents struct {
-	got []dispatch.Intent
 	err error
+	got []dispatch.Intent
 	mu  sync.Mutex
 }
 
@@ -327,8 +327,8 @@ func TestEnqueueDuplicateProgressedJobsShortCircuit(t *testing.T) {
 
 	hash := strings.Repeat("a", 64)
 	cases := [...]struct {
-		existing enqueue.Existing
 		name     string
+		existing enqueue.Existing
 	}{
 		{
 			name: "dead with pending dlq intent",

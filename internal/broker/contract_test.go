@@ -3,7 +3,7 @@ package broker_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"os"
 	"regexp"
 	"slices"
@@ -23,7 +23,7 @@ func TestEnqueueGoldenMatchesSchemaATCONTRACT02(t *testing.T) {
 
 	var schema map[string]any
 
-	err = json.Unmarshal(raw, &schema)
+	err = jsonv2.Unmarshal(raw, &schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestEnqueueGoldenMatchesSchemaATCONTRACT02(t *testing.T) {
 
 	var exemplar map[string]any
 
-	err = json.Unmarshal(body, &exemplar)
+	err = jsonv2.Unmarshal(body, &exemplar)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +101,7 @@ func TestDLQGoldenMatchesSchemaATCONTRACT04(t *testing.T) {
 
 	var schema map[string]any
 
-	err = json.Unmarshal(raw, &schema)
+	err = jsonv2.Unmarshal(raw, &schema)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestDLQGoldenMatchesSchemaATCONTRACT04(t *testing.T) {
 
 	var malformed map[string]any
 
-	err = json.Unmarshal(malformedBody, &malformed)
+	err = jsonv2.Unmarshal(malformedBody, &malformed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func assertDLQExemplar(t *testing.T, variant map[string]any, body []byte) {
 
 	var exemplar map[string]any
 
-	err := json.Unmarshal(body, &exemplar)
+	err := jsonv2.Unmarshal(body, &exemplar)
 	if err != nil {
 		t.Fatalf("exemplar json: %v", err)
 	}

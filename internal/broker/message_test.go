@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"strings"
 	"testing"
@@ -27,7 +27,7 @@ func TestMarshalParseEnqueueContract(t *testing.T) {
 
 	var raw map[string]any
 
-	err = json.Unmarshal(body, &raw)
+	err = jsonv2.Unmarshal(body, &raw)
 	if err != nil {
 		t.Fatalf("json: %v", err)
 	}
@@ -50,9 +50,9 @@ func TestParseEnqueueRejectsUnknownAndInvalid(t *testing.T) {
 	t.Parallel()
 
 	tests := [...]struct {
+		want error
 		name string
 		body string
-		want error
 	}{
 		{
 			name: "unknown field AT-CONTRACT-04",

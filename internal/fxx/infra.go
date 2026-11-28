@@ -3,6 +3,7 @@ package fxx
 import (
 	"context"
 	"fmt"
+	"math"
 
 	"go.uber.org/fx"
 	"go.uber.org/zap"
@@ -60,14 +61,22 @@ func ValidateInfrastructure(cfg *platform.Config) (*platform.Config, error) {
 	return cfg, nil
 }
 
-func BindRuntime(lc fx.Lifecycle, log *zap.Logger) {
+func BindRuntime(lc fx.Lifecycle, cfg *platform.Config, log *zap.Logger) {
 	lc.Append(fx.StartStopHook(
 		func(_ context.Context) error {
 			calibrated, err := platform.CalibrateMemoryLimit()
 			if err != nil && log != nil {
 				log.Warn("cgroup memory limit calibration skipped", zap.Error(err))
-			} else if calibrated > 0 && log != nil {
+			} else if calibrated > 0 && calibrated < math.MaxInt64 && log != nil {
 				log.Info("calibrated runtime memory limit from cgroup", zap.Int64("limit_bytes", calibrated))
+			}
+
+			if log != nil && cfg != nil {
+				log.Info(
+					"runtime infrastructure endpoints",
+					zap.String("mongo_endpoint", cfg.SanitizedMongoURI()),
+					zap.String("amqp_endpoint", cfg.SanitizedAMQPURI()),
+				)
 			}
 
 			return nil

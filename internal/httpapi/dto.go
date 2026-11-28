@@ -1,17 +1,17 @@
 package httpapi
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"time"
 
 	"github.com/flexer2006/hopper/internal/query"
 )
 
 type createRequest struct {
-	Payload     json.RawMessage `json:"payload"`
-	Type        string          `json:"type"`
-	Target      string          `json:"target"`
-	MaxAttempts *int            `json:"max_attempts"`
+	MaxAttempts *int           `json:"max_attempts"`
+	Type        string         `json:"type"`
+	Target      string         `json:"target"`
+	Payload     jsontext.Value `json:"payload"`
 }
 
 type idBody struct {
@@ -39,41 +39,41 @@ type jobSummaryDTO struct {
 }
 
 type jobDTO struct {
-	CreatedAt     time.Time       `json:"created_at"`
-	UpdatedAt     time.Time       `json:"updated_at"`
-	Payload       json.RawMessage `json:"payload"`
-	Attempts      []attemptDTO    `json:"attempts"`
-	ReplayHistory []replayDTO     `json:"replay_history,omitempty"`
-	ID            string          `json:"id"`
-	Type          string          `json:"type"`
-	Target        string          `json:"target"`
-	Status        string          `json:"status"`
-	Cycle         int             `json:"cycle"`
-	AttemptsDone  int             `json:"attempts_done"`
-	MaxAttempts   int             `json:"max_attempts"`
+	CreatedAt     time.Time      `json:"created_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
+	ID            string         `json:"id"`
+	Type          string         `json:"type"`
+	Target        string         `json:"target"`
+	Status        string         `json:"status"`
+	Payload       jsontext.Value `json:"payload"`
+	Attempts      []attemptDTO   `json:"attempts"`
+	ReplayHistory []replayDTO    `json:"replay_history,omitzero"`
+	Cycle         int            `json:"cycle"`
+	AttemptsDone  int            `json:"attempts_done"`
+	MaxAttempts   int            `json:"max_attempts"`
 }
 
 type attemptDTO struct {
 	At           time.Time `json:"at"`
-	Error        string    `json:"error,omitempty"`
+	Error        string    `json:"error,omitzero"`
 	Outcome      string    `json:"outcome"`
-	FailureClass string    `json:"failure_class,omitempty"`
+	FailureClass string    `json:"failure_class,omitzero"`
 	Cycle        int       `json:"cycle"`
 	Attempt      int       `json:"attempt"`
 	DurationMS   int       `json:"duration_ms"`
-	StatusCode   int       `json:"status_code,omitempty"`
+	StatusCode   int       `json:"status_code,omitzero"`
 }
 
 type replayDTO struct {
 	At        time.Time `json:"at"`
-	By        string    `json:"by,omitempty"`
+	By        string    `json:"by,omitzero"`
 	FromCycle int       `json:"from_cycle"`
 	ToCycle   int       `json:"to_cycle"`
 }
 
 type healthBody struct {
-	Status string            `json:"status"`
 	Checks map[string]string `json:"checks"`
+	Status string            `json:"status"`
 }
 
 func publicJob(job query.Job) jobDTO {
@@ -95,7 +95,7 @@ func publicJob(job query.Job) jobDTO {
 
 	payload := job.Payload
 	if len(payload) == 0 {
-		payload = json.RawMessage("{}")
+		payload = jsontext.Value("{}")
 	}
 
 	out := jobDTO{

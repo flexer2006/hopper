@@ -1,6 +1,7 @@
 package platform_test
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -85,5 +86,28 @@ func TestCalibrateMemoryLimitRespectsExplicitEnv(t *testing.T) {
 
 	if _, err := platform.CalibrateMemoryLimitFrom(p, 0.85); err != nil {
 		t.Fatalf("CalibrateMemoryLimitFrom() with GOMEMLIMIT set err = %v", err)
+	}
+}
+
+func TestCalibrateMemoryLimitFromNaNRatio(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	t.Setenv("GOMEMLIMIT", "")
+
+	p := filepath.Join(t.TempDir(), "memory.max")
+	if err := os.WriteFile(p, []byte("268435456\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := platform.CalibrateMemoryLimitFrom(p, math.NaN())
+	if err != nil {
+		t.Fatalf("CalibrateMemoryLimitFrom(NaN) err = %v", err)
+	}
+
+	rawMax := float64(268435456)
+	want := int64(rawMax * 0.85)
+	if got != want {
+		t.Fatalf("CalibrateMemoryLimitFrom(NaN) = %d, want %d", got, want)
 	}
 }

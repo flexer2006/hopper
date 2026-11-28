@@ -15,55 +15,45 @@ import (
 )
 
 type SessionConfig struct {
-	URI string
-
+	Log            *zap.Logger
+	URI            string
 	ConsumerQueue  string
 	ConsumerTag    string
 	ConfirmTimeout time.Duration
 	InitialBackoff time.Duration
 	MaxBackoff     time.Duration
-
-	Prefetch int
-
-	Log     *zap.Logger
-	Consume bool
+	Prefetch       int
+	Consume        bool
 }
 
 type Session struct {
-	cfg SessionConfig
-
-	consumerQueue string
-	consumerTag   string
-
-	wg sync.WaitGroup
-
-	conn           sessionConn
-	pubCh          sessionChannel
-	subCh          sessionChannel
-	dial           func(uri string) (sessionConn, error)
-	log            *zap.Logger
-	initialBackoff time.Duration
-	maxBackoff     time.Duration
-
-	prefetch int
-
-	pub        *Publisher
-	deliveries chan amqp.Delivery
-	subUpdates chan (<-chan amqp.Delivery)
-	stopCh     chan struct{}
-	cancelCh   chan struct{}
-
+	conn                sessionConn
+	subCh               sessionChannel
+	pubCh               sessionChannel
+	pub                 *Publisher
+	stopCh              chan struct{}
+	dial                func(uri string) (sessionConn, error)
+	log                 *zap.Logger
 	retCh               <-chan amqp.Return
+	cancelCh            chan struct{}
+	deliveries          chan amqp.Delivery
+	subUpdates          chan (<-chan amqp.Delivery)
+	consumerTag         string
+	consumerQueue       string
+	cfg                 SessionConfig
+	wg                  sync.WaitGroup
+	initialBackoff      time.Duration
+	prefetch            int
+	maxBackoff          time.Duration
 	mu                  sync.RWMutex
 	stopOnce            sync.Once
 	cancelOnce          sync.Once
 	closeDeliveriesOnce sync.Once
 	wantConsumer        bool
-
-	starting         bool
-	started          bool
-	stopped          bool
-	consumerCanceled bool
+	starting            bool
+	started             bool
+	stopped             bool
+	consumerCanceled    bool
 }
 
 type sessionConn interface {

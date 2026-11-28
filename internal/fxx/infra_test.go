@@ -1,12 +1,16 @@
 package fxx_test
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/fx"
 	"go.uber.org/goleak"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/flexer2006/hopper/internal/broker"
 	"github.com/flexer2006/hopper/internal/fxx"
@@ -29,8 +33,8 @@ func TestRequireInfrastructure(t *testing.T) {
 
 	tests := [...]struct {
 		want error
-		name string
 		cfg  *platform.Config
+		name string
 	}{
 		{
 			name: "nil config",
@@ -122,5 +126,60 @@ func TestValidateInfrastructureRunsBeforeModuleInvokes(t *testing.T) {
 
 	if invoked {
 		t.Fatal("child module invoke ran before ValidateInfrastructure rejected config")
+	}
+}
+
+func TestBindRuntimeLogsSanitizedEndpoints(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+
+	const (
+		mongoInput = "alpha-example-value"
+		amqpInput  = "beta-example-value"
+	)
+
+	cfg := &platform.Config{
+		LogLevel: "info",
+		MongoURI: fmt.Sprintf("mongodb://hopper:%s@mongo:27017/hopper?replicaSet=rs0", mongoInput),
+		AMQPURI:  fmt.Sprintf("amqp://hopper:%s@rabbitmq:5672/", amqpInput),
+	}
+
+	log, err := platform.NewLoggerWithWriter(cfg, zapcore.AddSync(&buf))
+	if err != nil {
+		t.Fatalf("NewLoggerWithWriter() err = %v", err)
+	}
+
+	app := fx.New(
+		fx.NopLogger,
+		fx.Supply(cfg, log),
+		fx.Invoke(fxx.BindRuntime),
+	)
+	if err := app.Err(); err != nil {
+		t.Fatalf("app.Err() = %v", err)
+	}
+
+	if err := app.Start(t.Context()); err != nil {
+		t.Fatalf("app.Start() = %v", err)
+	}
+
+	if err := app.Stop(t.Context()); err != nil {
+		t.Fatalf("app.Stop() = %v", err)
+	}
+
+	wantMongo := fmt.Sprintf("mongodb://hopper:%s@mongo:27017/hopper?replicaSet=rs0", "xxxxx")
+	wantAMQP := fmt.Sprintf("amqp://hopper:%s@rabbitmq:5672/", "xxxxx")
+
+	logged := buf.String()
+	if !strings.Contains(logged, wantMongo) {
+		t.Fatalf("startup log missing sanitized mongo_endpoint: %s", logged)
+	}
+
+	if !strings.Contains(logged, wantAMQP) {
+		t.Fatalf("startup log missing sanitized amqp_endpoint: %s", logged)
+	}
+
+	if strings.Contains(logged, mongoInput) || strings.Contains(logged, amqpInput) {
+		t.Fatalf("startup log leaked raw credential: %s", logged)
 	}
 }

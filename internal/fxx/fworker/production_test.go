@@ -61,8 +61,8 @@ type cancelTrackingSource struct {
 }
 
 type nopAckDelivery struct {
-	body  []byte
 	acked chan struct{}
+	body  []byte
 }
 
 const (

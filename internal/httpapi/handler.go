@@ -13,28 +13,36 @@ import (
 )
 
 type Handler struct {
-	checks                                 []Checker
-	token                                  []byte
-	log                                    *zap.Logger
-	enqueue                                *enqueue.Service
-	query                                  *query.Service
-	replay                                 *replay.Service
-	limit                                  *limiter
-	healthCache                            *healthState
-	writeBudget                            time.Duration
-	maxBody, maxPayload, maxDepth, xffHops int
+	limit       *limiter
+	log         *zap.Logger
+	enqueue     *enqueue.Service
+	query       *query.Service
+	replay      *replay.Service
+	healthCache *healthState
+	token       []byte
+	checks      []Checker
+	writeBudget time.Duration
+	maxBody     int
+	maxPayload  int
+	maxDepth    int
+	xffHops     int
 }
 
 type Options struct {
-	Checks                                                                                     []Checker
-	Token                                                                                      string
-	Log                                                                                        *zap.Logger
-	Now                                                                                        func() time.Time
-	Enqueue                                                                                    *enqueue.Service
-	Query                                                                                      *query.Service
-	Replay                                                                                     *replay.Service
-	WriteBudget                                                                                time.Duration
-	MaxRequestBytes, MaxPayloadBytes, JSONMaxDepth, RateLimitRPM, RateLimitBurst, TrustXFFHops int
+	Replay          *replay.Service
+	Log             *zap.Logger
+	Now             func() time.Time
+	Enqueue         *enqueue.Service
+	Query           *query.Service
+	Token           string
+	Checks          []Checker
+	RateLimitBurst  int
+	MaxRequestBytes int
+	MaxPayloadBytes int
+	JSONMaxDepth    int
+	RateLimitRPM    int
+	WriteBudget     time.Duration
+	TrustXFFHops    int
 }
 
 const (

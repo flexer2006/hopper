@@ -10,11 +10,14 @@ import (
 )
 
 type stubProcess struct {
-	err, startErr, stopErr error
-
-	startTo, stopTo  time.Duration
-	wait             chan platform.ShutdownSignal
-	started, stopped bool
+	err      error
+	startErr error
+	stopErr  error
+	wait     chan platform.ShutdownSignal
+	startTo  time.Duration
+	stopTo   time.Duration
+	started  bool
+	stopped  bool
 }
 
 func (s *stubProcess) Err() error { return s.err }

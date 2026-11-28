@@ -1,13 +1,13 @@
 package httpapi //nolint:testpackage // boundPayload, jsonTooDeep, requestHash
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
 	"strings"
 	"testing"
 )
 
 func BenchmarkBoundPayload512(b *testing.B) {
-	raw := json.RawMessage(`{"pad":"` + strings.Repeat("a", 503) + `"}`)
+	raw := jsontext.Value(`{"pad":"` + strings.Repeat("a", 503) + `"}`)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(raw)))
 	for b.Loop() {

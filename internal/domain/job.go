@@ -7,11 +7,16 @@ type Status string
 type JobType string
 
 type Job struct {
-	Attempts                                                      []Attempt
-	ID, Target                                                    string
-	Type                                                          JobType
-	Status                                                        Status
-	Cycle, AttemptsDone, DeliveryStarts, MaxAttempts, ReplayCount int
+	ID             string
+	Target         string
+	Type           JobType
+	Status         Status
+	Attempts       []Attempt
+	Cycle          int
+	AttemptsDone   int
+	DeliveryStarts int
+	MaxAttempts    int
+	ReplayCount    int
 }
 
 type Route struct {

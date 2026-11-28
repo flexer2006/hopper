@@ -2,7 +2,7 @@ package httpapi_test
 
 import (
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -76,7 +76,7 @@ func loadJSONMap(t *testing.T, path string) map[string]any {
 
 	var doc map[string]any
 
-	err = json.Unmarshal(raw, &doc)
+	err = jsonv2.Unmarshal(raw, &doc)
 	if err != nil {
 		t.Fatalf("json %s: %v", path, err)
 	}
@@ -343,7 +343,7 @@ func TestPublicJobOmitsInternalsATCONTRACT03(t *testing.T) {
 	created := doReq(t, fx.h, http.MethodPost, "/v1/jobs", testutil.ValidToken(), idemKey, createJSON)
 	var id idBody
 
-	err := json.NewDecoder(created.Body).Decode(&id)
+	err := jsonv2.UnmarshalRead(created.Body, &id)
 	closeBody(t, created)
 	if err != nil {
 		t.Fatal(err)
@@ -363,7 +363,7 @@ func TestPublicJobOmitsInternalsATCONTRACT03(t *testing.T) {
 
 	var body map[string]any
 
-	err = json.Unmarshal(raw, &body)
+	err = jsonv2.Unmarshal(raw, &body)
 	if err != nil {
 		t.Fatalf("GET json: %v", err)
 	}
@@ -405,10 +405,10 @@ func TestOpenAPIHandlerResponsesContract(t *testing.T) {
 	paths := child(t, doc, "paths")
 
 	type responseCase struct {
+		run        func(t *testing.T) *http.Response
 		path       string
 		method     string
 		wantStatus int
-		run        func(t *testing.T) *http.Response
 	}
 
 	deadWithAttempts := func(t *testing.T) (apiFixture, string) {
@@ -749,7 +749,7 @@ func TestOpenAPIHandlerResponsesContract(t *testing.T) {
 		schema := child(t, child(t, child(t, respSpec, "content"), "application/json"), "schema")
 
 		var payload any
-		if err = json.Unmarshal(raw, &payload); err != nil {
+		if err = jsonv2.Unmarshal(raw, &payload); err != nil {
 			t.Fatalf("%s %s (%s) invalid JSON %q: %v", tc.method, tc.path, statusKey, raw, err)
 		}
 

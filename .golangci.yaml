@@ -16,6 +16,7 @@ linters:
     - copyloopvar
     - cyclop
     - decorder
+    - depguard
     - dogsled
     - dupl
     - dupword
@@ -103,6 +104,19 @@ linters:
       max-complexity: 15
     decorder:
       disable-dec-order-check: false
+    depguard:
+      rules:
+        no-google-uuid:
+          deny:
+            - pkg: github.com/google/uuid
+              desc: Use Go 1.27.4 stdlib uuid package instead
+        domain-stdlib-only:
+          files:
+            - "**/internal/domain/**.go"
+            - "!$test"
+          list-mode: strict
+          allow:
+            - $gostd
     dupl:
       threshold: 75
     errcheck:
@@ -138,6 +152,7 @@ linters:
       min-complexity: 15
     govet:
       enable:
+        - fieldalignment
         - nilness
         - shadow
     importas:

@@ -9,8 +9,8 @@ func TestMalformedEnqueueBodies(t *testing.T) {
 	t.Parallel()
 
 	cases := [...]struct {
-		body []byte
 		name string
+		body []byte
 	}{
 		{name: "uppercase id", body: []byte(`{"job_id":"AAAAAAAAAAAAAAAAAAAAAAAA"}`)},
 		{

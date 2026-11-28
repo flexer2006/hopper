@@ -27,9 +27,9 @@ type dlqHit struct {
 }
 
 type recPub struct {
+	err error
 	got [][2]string
 	dlq []dlqHit
-	err error
 	mu  sync.Mutex
 }
 

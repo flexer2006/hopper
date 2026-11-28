@@ -15,14 +15,21 @@ import (
 )
 
 type stubJobs struct {
-	pending, healing                                                      []dispatch.Intent
-	expired, recovered                                                    []string
-	listErr, healList, leaseErr, recoverErr, promoteErr, healErr, markErr error
-
-	pendingCalls, healingCalls int
-	mu                         sync.Mutex
-	recoverOK                  bool
-
+	promoteErr   error
+	healErr      error
+	markErr      error
+	recoverErr   error
+	listErr      error
+	healList     error
+	leaseErr     error
+	recovered    []string
+	healing      []dispatch.Intent
+	expired      []string
+	pending      []dispatch.Intent
+	pendingCalls int
+	healingCalls int
+	mu           sync.Mutex
+	recoverOK    bool
 	allDeadlines bool
 	deadlineInit bool
 }

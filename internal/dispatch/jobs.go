@@ -7,10 +7,13 @@ import (
 )
 
 type Intent struct {
-	ID, Queue, Kind, Reason string
-	NotBefore               *time.Time
-
-	Generation, Cycle int
+	NotBefore  *time.Time
+	ID         string
+	Queue      string
+	Kind       string
+	Reason     string
+	Generation int
+	Cycle      int
 }
 
 type Jobs interface {

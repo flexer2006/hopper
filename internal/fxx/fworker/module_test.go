@@ -29,8 +29,8 @@ type blockSource struct{}
 type okHTTP struct{}
 
 type ackDelivery struct {
-	body []byte
 	done chan struct{}
+	body []byte
 }
 
 type onceSource struct {

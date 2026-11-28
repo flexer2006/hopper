@@ -2,7 +2,6 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -171,10 +170,7 @@ func (h *Handler) parseCreate(r *http.Request) ([]byte, enqueue.Record, error) {
 	err = jsonv2.Unmarshal(
 		raw,
 		&req,
-		json.DefaultOptionsV1(),
 		jsonv2.RejectUnknownMembers(true),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
 		jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(unmarshalStrictIntPtr)),
 	)
 	if err != nil {
@@ -221,7 +217,7 @@ func unmarshalStrictIntPtr(dec *jsontext.Decoder, dst **int) error {
 		return errJSONSyntax
 	}
 
-	*dst = &val
+	*dst = new(val)
 
 	return nil
 }

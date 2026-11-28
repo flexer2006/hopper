@@ -3,7 +3,7 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
@@ -61,8 +61,8 @@ type staticCheck struct {
 type errReplayStore struct{ err error }
 
 type cancelOnWriteStore struct {
-	id     string
 	cancel context.CancelFunc
+	id     string
 }
 
 type probePublisher struct {
@@ -75,11 +75,10 @@ type probePublisher struct {
 }
 
 type blockingProbe struct {
-	deadlns []time.Time
-	name    string
-
 	started chan struct{}
 	release chan struct{}
+	name    string
+	deadlns []time.Time
 	mu      sync.Mutex
 	calls   atomic.Int32
 }
@@ -289,7 +288,7 @@ func createJob(t *testing.T, fx apiFixture, key, payload string) string {
 
 	var body idBody
 
-	err := json.NewDecoder(created.Body).Decode(&body)
+	err := jsonv2.UnmarshalRead(created.Body, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +320,7 @@ func decodeErr(t *testing.T, res *http.Response) errBody {
 
 	var body errBody
 
-	err = json.Unmarshal(raw, &body)
+	err = jsonv2.Unmarshal(raw, &body)
 	if err != nil {
 		t.Fatalf("json %s: %v", raw, err)
 	}
@@ -347,7 +346,7 @@ func TestCreateJobAccepted(t *testing.T) {
 
 	var body idBody
 
-	err := json.NewDecoder(res.Body).Decode(&body)
+	err := jsonv2.UnmarshalRead(res.Body, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +382,7 @@ func TestCreateJobIdempotentRetry(t *testing.T) {
 
 	var a idBody
 
-	err := json.NewDecoder(first.Body).Decode(&a)
+	err := jsonv2.UnmarshalRead(first.Body, &a)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +396,7 @@ func TestCreateJobIdempotentRetry(t *testing.T) {
 
 	var b idBody
 
-	err = json.NewDecoder(second.Body).Decode(&b)
+	err = jsonv2.UnmarshalRead(second.Body, &b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -663,7 +662,7 @@ func TestCreateJobMaxAttemptsValidation(t *testing.T) {
 			}
 
 			var id idBody
-			if err := json.NewDecoder(res.Body).Decode(&id); err != nil {
+			if err := jsonv2.UnmarshalRead(res.Body, &id); err != nil {
 				t.Fatal(err)
 			}
 
@@ -689,7 +688,7 @@ func TestCreateJobPendingRetryDoesNotRepublishJobs(t *testing.T) {
 
 	var body idBody
 
-	err := json.NewDecoder(first.Body).Decode(&body)
+	err := jsonv2.UnmarshalRead(first.Body, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,22 +748,9 @@ func TestCreateAndReplayWithoutCancel(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+testutil.ValidToken())
 		req.Header.Set("Idempotency-Key", idemKey)
 
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		res := rec.Result()
-		defer closeBody(t, res)
+		deadline := assertAcceptedAndPublished(t, h, req, pub)
 
-		if res.StatusCode != http.StatusAccepted {
-			t.Fatalf("status = %d, want 202", res.StatusCode)
-		}
-
-		pub.mu.Lock()
-		defer pub.mu.Unlock()
-		if pub.seen != 1 || pub.ctxErr != nil || !pub.hasDeadline {
-			t.Fatalf("pub seen=%d ctxErr=%v hasDeadline=%v", pub.seen, pub.ctxErr, pub.hasDeadline)
-		}
-
-		if rem := time.Until(pub.deadline); rem <= 0 || rem > 5*time.Second {
+		if rem := time.Until(deadline); rem <= 0 || rem > 5*time.Second {
 			t.Fatalf("write deadline remaining = %s, want within (0, 5s]", rem)
 		}
 	})
@@ -789,20 +775,7 @@ func TestCreateAndReplayWithoutCancel(t *testing.T) {
 		)
 		req.Header.Set("Authorization", "Bearer "+testutil.ValidToken())
 
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		res := rec.Result()
-		defer closeBody(t, res)
-
-		if res.StatusCode != http.StatusAccepted {
-			t.Fatalf("status = %d, want 202", res.StatusCode)
-		}
-
-		pub.mu.Lock()
-		defer pub.mu.Unlock()
-		if pub.seen != 1 || pub.ctxErr != nil || !pub.hasDeadline {
-			t.Fatalf("pub seen=%d ctxErr=%v hasDeadline=%v", pub.seen, pub.ctxErr, pub.hasDeadline)
-		}
+		assertAcceptedAndPublished(t, h, req, pub)
 	})
 }
 
@@ -1012,15 +985,15 @@ func TestGetJobIncludesReplayHistory(t *testing.T) {
 	}
 
 	var view struct {
+		Status        string `json:"status"`
 		ReplayHistory []struct {
 			FromCycle int `json:"from_cycle"`
 			ToCycle   int `json:"to_cycle"`
 		} `json:"replay_history"`
-		Status string `json:"status"`
-		Cycle  int    `json:"cycle"`
+		Cycle int `json:"cycle"`
 	}
 
-	err = json.Unmarshal(raw, &view)
+	err = jsonv2.Unmarshal(raw, &view)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1094,11 +1067,11 @@ func TestHealthzPartialDown503(t *testing.T) {
 	}
 
 	var body struct {
-		Status string            `json:"status"`
 		Checks map[string]string `json:"checks"`
+		Status string            `json:"status"`
 	}
 
-	err = json.Unmarshal(raw, &body)
+	err = jsonv2.Unmarshal(raw, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1446,7 +1419,7 @@ func TestCreateJobConcurrentDuplicateKeyATIDEM06(t *testing.T) {
 			statuses[i] = res.StatusCode
 
 			var body idBody
-			err := json.NewDecoder(res.Body).Decode(&body)
+			err := jsonv2.UnmarshalRead(res.Body, &body)
 			closeBody(t, res)
 			if err != nil {
 				t.Errorf("worker %d decode err = %v", i, err)
@@ -1531,22 +1504,20 @@ func TestGetJobIncludesAttemptsATGET01(t *testing.T) {
 	}
 
 	var view struct {
+		Status   string `json:"status"`
 		Attempts []struct {
 			Outcome      string `json:"outcome"`
 			FailureClass string `json:"failure_class"`
-
-			Error      string `json:"error"`
-			Cycle      int    `json:"cycle"`
-			Attempt    int    `json:"attempt"`
-			DurationMS int    `json:"duration_ms"`
-
-			StatusCode int `json:"status_code"`
+			Error        string `json:"error"`
+			Cycle        int    `json:"cycle"`
+			Attempt      int    `json:"attempt"`
+			DurationMS   int    `json:"duration_ms"`
+			StatusCode   int    `json:"status_code"`
 		} `json:"attempts"`
-		Status       string `json:"status"`
-		AttemptsDone int    `json:"attempts_done"`
+		AttemptsDone int `json:"attempts_done"`
 	}
 
-	if err = json.Unmarshal(raw, &view); err != nil {
+	if err = jsonv2.Unmarshal(raw, &view); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1589,6 +1560,28 @@ func TestRouterUnknownRouteAndMethodReturnJSON(t *testing.T) {
 	if gotWrong.Code != "validation_failed" {
 		t.Fatalf("wrong method code = %q, want validation_failed", gotWrong.Code)
 	}
+}
+
+func assertAcceptedAndPublished(t *testing.T, h http.Handler, req *http.Request, pub *probePublisher) time.Time {
+	t.Helper()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	res := rec.Result()
+	defer closeBody(t, res)
+
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202", res.StatusCode)
+	}
+
+	pub.mu.Lock()
+	defer pub.mu.Unlock()
+
+	if pub.seen != 1 || pub.ctxErr != nil || !pub.hasDeadline {
+		t.Fatalf("pub seen=%d ctxErr=%v hasDeadline=%v", pub.seen, pub.ctxErr, pub.hasDeadline)
+	}
+
+	return pub.deadline
 }
 
 func closeBody(t *testing.T, res *http.Response) {

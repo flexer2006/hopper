@@ -34,11 +34,12 @@ type Worker struct {
 }
 
 type Config struct {
-	WorkerID     string
-	Now          func() time.Time
-	ParseEnqueue ParseFunc
-
-	AttemptBudget, OutcomeTimeout, ConfirmTimeout time.Duration
+	Now            func() time.Time
+	ParseEnqueue   ParseFunc
+	WorkerID       string
+	AttemptBudget  time.Duration
+	OutcomeTimeout time.Duration
+	ConfirmTimeout time.Duration
 }
 
 const defaultBudget = 25 * time.Second

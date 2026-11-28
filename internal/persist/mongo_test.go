@@ -36,16 +36,14 @@ type findAllCall struct {
 }
 
 type fakeDriverColl struct {
-	inserted []*jobDoc
-
+	insertErr          error
+	findOneFn          func(filter any, opts options.FindOneOptions) (jobDoc, error)
+	findAndUpdateFn    func(filter, update any, opts options.FindOneAndUpdateOptions) (jobDoc, error)
+	findAllFn          func(filter any, opts options.FindOptions) ([]jobDoc, error)
+	inserted           []*jobDoc
 	findOneCalls       []findOneCall
 	findAndUpdateCalls []findAndUpdateCall
 	findAllCalls       []findAllCall
-	insertErr          error
-
-	findOneFn       func(filter any, opts options.FindOneOptions) (jobDoc, error)
-	findAndUpdateFn func(filter, update any, opts options.FindOneAndUpdateOptions) (jobDoc, error)
-	findAllFn       func(filter any, opts options.FindOptions) ([]jobDoc, error)
 }
 
 func (f *fakeDriverColl) insertOne(_ context.Context, doc any) error {

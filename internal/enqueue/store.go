@@ -8,10 +8,13 @@ import (
 )
 
 type Record struct {
-	Payload                              []byte
-	ID, Target, ProducerKey, RequestHash string
-	Type                                 domain.JobType
-	MaxAttempts                          int
+	ID          string
+	Target      string
+	ProducerKey string
+	RequestHash string
+	Type        domain.JobType
+	Payload     []byte
+	MaxAttempts int
 }
 
 type Existing struct {

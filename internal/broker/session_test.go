@@ -16,38 +16,32 @@ import (
 )
 
 type fakeSessionConn struct {
-	channels    []*fakeSessionChannel
-	closeNotify []chan *amqp.Error
 	channelErr  error
 	closeErr    error
-
-	nextChIdx int
-	mu        sync.Mutex
-
-	closed bool
+	channels    []*fakeSessionChannel
+	closeNotify []chan *amqp.Error
+	nextChIdx   int
+	mu          sync.Mutex
+	closed      bool
 }
 
 type fakeSessionChannel struct {
-	returns     []chan amqp.Return
-	closeNotify []chan *amqp.Error
+	publishErr  error
 	confirmErr  error
 	qosErr      error
 	consumeErr  error
 	cancelErr   error
 	closeErr    error
-	publishErr  error
-
-	cancelTag string
-	qosCount  int
-
-	deliveries chan amqp.Delivery
-	mu         sync.Mutex
-
-	confirmed bool
-	declared  bool
-
-	closed   bool
-	canceled bool
+	deliveries  chan amqp.Delivery
+	cancelTag   string
+	returns     []chan amqp.Return
+	closeNotify []chan *amqp.Error
+	qosCount    int
+	mu          sync.Mutex
+	confirmed   bool
+	declared    bool
+	closed      bool
+	canceled    bool
 }
 
 func newFakeSessionChannel() *fakeSessionChannel {
@@ -393,8 +387,7 @@ func TestURIAndErrorRedaction(t *testing.T) {
 			t.Fatalf("ValidateURI leaked credential: %v", err)
 		}
 
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.URL != "" {
+		if urlErr, ok := errors.AsType[*url.Error](err); ok && urlErr.URL != "" {
 			t.Fatalf("url.Error.URL = %q, want empty", urlErr.URL)
 		}
 	})

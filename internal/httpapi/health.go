@@ -14,10 +14,9 @@ type Checker interface {
 }
 
 type healthState struct {
-	cached healthSnapshot
-	now    func() time.Time
-
+	now      func() time.Time
 	inFlight *healthFlight
+	cached   healthSnapshot
 	mu       sync.Mutex
 }
 
@@ -27,14 +26,13 @@ type healthResult struct {
 }
 
 type healthFlight struct {
-	res  healthResult
 	done chan struct{}
+	res  healthResult
 }
 
 type healthSnapshot struct {
-	res healthResult
-	at  time.Time
-
+	at    time.Time
+	res   healthResult
 	valid bool
 }
 

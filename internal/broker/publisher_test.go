@@ -27,8 +27,9 @@ type blockingWaiter struct {
 }
 
 type publishCall struct {
-	msg           amqp.Publishing
-	exchange, key string
+	exchange string
+	key      string
+	msg      amqp.Publishing
 }
 
 type confirmCall struct {
@@ -37,9 +38,9 @@ type confirmCall struct {
 }
 
 type fakeConfirmChannel struct {
-	call     confirmCall
 	err      error
 	deferred *amqp.DeferredConfirmation
+	call     confirmCall
 }
 
 func (stub stubWaiter) WaitContext(ctx context.Context) (bool, error) {

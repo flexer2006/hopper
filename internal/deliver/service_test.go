@@ -20,30 +20,26 @@ import (
 )
 
 type fakeJobs struct {
-	claimOut deliver.ClaimOut
-
+	claimErr     error
+	commitErr    error
+	commitFn     func(context.Context, deliver.OutcomeIn) (dispatch.Intent, error)
 	commitIntent dispatch.Intent
-
-	claims   []deliver.ClaimIn
-	commits  []deliver.OutcomeIn
-	claimErr error
-
-	commitErr error
-	commitFn  func(context.Context, deliver.OutcomeIn) (dispatch.Intent, error)
-	mu        sync.Mutex
+	claims       []deliver.ClaimIn
+	commits      []deliver.OutcomeIn
+	claimOut     deliver.ClaimOut
+	mu           sync.Mutex
 }
 
 type fakeHTTP struct {
-	res deliver.HTTPResult
-
-	reqs  []deliver.HTTPRequest
 	err   error
+	reqs  []deliver.HTTPRequest
+	res   deliver.HTTPResult
 	calls int
 }
 
 type fakePub struct {
-	intents []dispatch.Intent
 	err     error
+	intents []dispatch.Intent
 }
 
 type deadlinePub struct{ seen *bool }

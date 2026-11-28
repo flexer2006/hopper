@@ -2,7 +2,7 @@ package fapi_test
 
 import (
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"io"
 	"net"
 	"net/http"
@@ -222,8 +222,8 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 	}
 
 	type httpRes struct {
-		id     string
 		err    error
+		id     string
 		status int
 	}
 
@@ -265,7 +265,7 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 			ID string `json:"id"`
 		}
 
-		unmarshalErr := json.Unmarshal(raw, &out)
+		unmarshalErr := jsonv2.Unmarshal(raw, &out)
 		reqDone <- httpRes{status: resp.StatusCode, id: out.ID, err: unmarshalErr}
 	}()
 

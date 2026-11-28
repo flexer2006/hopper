@@ -13,7 +13,7 @@ import (
 func TestPinDialRejectsNetworkAndAddr(t *testing.T) {
 	t.Parallel()
 
-	dial := NewWithLimits(0, 0).pinDial("8.8.8.8:80")
+	dial := NewWithLimits(0, 0).pinDial(netip.MustParseAddrPort("8.8.8.8:80"))
 
 	_, err := dial(t.Context(), "udp", "8.8.8.8:80")
 	if !errors.Is(err, errDialMismatch) {
@@ -57,7 +57,7 @@ func TestDialTCPDefaultDialer(t *testing.T) {
 		}
 	}()
 
-	conn, err := NewWithLimits(0, 0).dialTCP(t.Context(), "tcp", ln.Addr().String())
+	conn, err := NewWithLimits(0, 0).dialTCP(t.Context(), "tcp", netip.MustParseAddrPort(ln.Addr().String()))
 	if err != nil {
 		t.Fatal(err)
 	}

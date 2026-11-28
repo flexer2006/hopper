@@ -347,8 +347,8 @@ func TestPendingDispatchClearsOptionalFieldsWithoutDuplicateKeys(t *testing.T) {
 	t.Parallel()
 
 	pipelines := [...]struct {
-		pipeline mongo.Pipeline
 		name     string
+		pipeline mongo.Pipeline
 	}{
 		{name: "CapDead", pipeline: persist.CapDeadPipeline()},
 		{name: "EnqueuePending", pipeline: persist.EnqueuePendingPipeline()},

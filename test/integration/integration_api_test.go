@@ -4,7 +4,7 @@ package integration_test
 
 import (
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"strings"
@@ -41,7 +41,7 @@ func TestLiveATUC1101Healthz(t *testing.T) {
 
 	var body map[string]any
 
-	err = json.Unmarshal(res.raw, &body)
+	err = jsonv2.Unmarshal(res.raw, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestLiveATLIST01DeadList(t *testing.T) {
 		Items []map[string]any `json:"items"`
 	}
 
-	err = json.Unmarshal(res.raw, &body)
+	err = jsonv2.Unmarshal(res.raw, &body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func assertPublicJobShape(t *testing.T, cfg labConfig, id string) {
 
 	var job map[string]any
 
-	err = json.Unmarshal(res.raw, &job)
+	err = jsonv2.Unmarshal(res.raw, &job)
 	if err != nil {
 		t.Fatal(err)
 	}

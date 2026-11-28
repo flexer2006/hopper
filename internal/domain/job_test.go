@@ -52,12 +52,10 @@ func TestNewJobDefaultsAndRejects(t *testing.T) {
 	t.Parallel()
 
 	tests := [...]struct {
-		params domain.NewParams
-		name   string
-
 		wantErr error
-
+		name    string
 		wantTyp domain.JobType
+		params  domain.NewParams
 		wantMax int
 	}{
 		{
@@ -265,11 +263,10 @@ func TestRecordSuccess(t *testing.T) {
 	})
 
 	for _, tc := range [...]struct {
-		name string
-
 		wantErr error
 		build   func(t *testing.T) *domain.Job
 		attempt *domain.Attempt
+		name    string
 	}{
 		{
 			name:    "from queued",
@@ -420,11 +417,10 @@ func TestRecordFailureHTTPRoutes(t *testing.T) {
 	})
 
 	for _, tc := range [...]struct {
-		name string
-
 		wantErr error
 		build   func(t *testing.T) *domain.Job
 		attempt *domain.Attempt
+		name    string
 	}{
 		{
 			name:    "from queued",

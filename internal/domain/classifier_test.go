@@ -13,11 +13,10 @@ func TestClassifyHTTP(t *testing.T) {
 	t.Parallel()
 
 	tests := [...]struct {
-		name string
-
+		wantErr error
+		name    string
 		outcome domain.Outcome
 		class   domain.FailureClass
-		wantErr error
 		code    int
 	}{
 		{
@@ -102,10 +101,9 @@ func TestClassifyLocal(t *testing.T) {
 	t.Parallel()
 
 	tests := [...]struct {
-		name string
-
-		class   domain.FailureClass
 		wantErr error
+		name    string
+		class   domain.FailureClass
 		kind    domain.LocalKind
 	}{
 		{name: "transport", kind: domain.LocalTransport, class: domain.ClassRetryable},

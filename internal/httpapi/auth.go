@@ -46,5 +46,11 @@ func tokenEqual(want []byte, got string) bool {
 	sumWant := sha256.Sum256(want)
 	sumGot := sha256.Sum256([]byte(got))
 
-	return subtle.ConstantTimeCompare(sumWant[:], sumGot[:]) == 1
+	var eq bool
+
+	subtle.WithDataIndependentTiming(func() {
+		eq = subtle.ConstantTimeCompare(sumWant[:], sumGot[:]) == 1
+	})
+
+	return eq
 }

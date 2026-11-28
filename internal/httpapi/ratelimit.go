@@ -10,26 +10,26 @@ import (
 )
 
 type limiter struct {
-	shards []rateShard
 	now    func() time.Time
-
-	rpm, burst int
+	shards []rateShard
+	rpm    int
+	burst  int
 }
 
 type rateShard struct {
-	root  bucket
 	items map[string]*bucket
-
-	cap int
-	mu  sync.Mutex
+	root  bucket
+	cap   int
+	mu    sync.Mutex
 }
 
 type bucket struct {
-	last, lastSeen time.Time
-	key            string
-	prev, next     *bucket
-
-	tokens float64
+	last     time.Time
+	lastSeen time.Time
+	prev     *bucket
+	next     *bucket
+	key      string
+	tokens   float64
 }
 
 const (

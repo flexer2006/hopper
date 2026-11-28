@@ -3,9 +3,11 @@ package deliver
 import "context"
 
 type HTTPRequest struct {
-	Payload        []byte
-	Target, JobID  string
-	Cycle, Attempt int
+	Target  string
+	JobID   string
+	Payload []byte
+	Cycle   int
+	Attempt int
 }
 
 type HTTPResult struct {

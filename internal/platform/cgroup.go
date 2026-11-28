@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -23,7 +24,18 @@ const (
 var errMemoryUnlimited = errors.New("cgroup memory limit is unlimited")
 
 func readMemoryMax(path string) (int64, error) {
-	data, err := os.ReadFile(path)
+	clean := filepath.Clean(path)
+
+	root, err := os.OpenRoot(filepath.Dir(clean))
+	if err != nil {
+		return unsetMemoryLimit, fmt.Errorf("read cgroup memory.max: %w", err)
+	}
+
+	defer func() {
+		_ = root.Close()
+	}()
+
+	data, err := root.ReadFile(filepath.Base(clean))
 	if err != nil {
 		return unsetMemoryLimit, fmt.Errorf("read cgroup memory.max: %w", err)
 	}
@@ -54,7 +66,7 @@ func CalibrateMemoryLimitFrom(path string, ratio float64) (int64, error) {
 		return debug.SetMemoryLimit(queryCurrentMemoryLimit), nil
 	}
 
-	if ratio <= 0.0 || ratio >= 1.0 {
+	if !(ratio > 0.0 && ratio < 1.0) {
 		ratio = defaultMemoryLimitRatio
 	}
 

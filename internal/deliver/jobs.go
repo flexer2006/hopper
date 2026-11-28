@@ -10,24 +10,30 @@ import (
 type ClaimIn struct{ ID, WorkerID string }
 
 type ClaimOut struct {
-	Payload []byte
-
-	Attempts   []domain.Attempt
-	PayloadErr error
-
-	Target, FenceToken, ID string
-	Status                 domain.Status
-	CapIntent              *dispatch.Intent
-
-	Cycle, Attempt, MaxAttempts int
-	Generation                  int
+	PayloadErr  error
+	CapIntent   *dispatch.Intent
+	Target      string
+	FenceToken  string
+	ID          string
+	Status      domain.Status
+	Payload     []byte
+	Attempts    []domain.Attempt
+	Cycle       int
+	Attempt     int
+	MaxAttempts int
+	Generation  int
 }
 
 type OutcomeIn struct {
-	Attempts                                      []domain.Attempt
-	ID, FenceToken, Queue                         string
-	Status                                        domain.Status
-	DelaySeconds, AttemptsDone, Cycle, Generation int
+	ID           string
+	FenceToken   string
+	Queue        string
+	Status       domain.Status
+	Attempts     []domain.Attempt
+	DelaySeconds int
+	AttemptsDone int
+	Cycle        int
+	Generation   int
 }
 
 type Jobs interface {

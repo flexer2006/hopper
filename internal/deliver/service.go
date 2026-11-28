@@ -18,9 +18,8 @@ type OutboxPublisher interface {
 }
 
 type Config struct {
-	WorkerID string
-	Now      func() time.Time
-
+	Now            func() time.Time
+	WorkerID       string
 	OutcomeTimeout time.Duration
 	ConfirmTimeout time.Duration
 }
@@ -33,14 +32,12 @@ type Result struct {
 }
 
 type Service struct {
-	jobs Jobs
-	http HTTP
-	pub  OutboxPublisher
-
-	workerID string
-	log      *zap.Logger
-	now      func() time.Time
-
+	jobs           Jobs
+	http           HTTP
+	pub            OutboxPublisher
+	log            *zap.Logger
+	now            func() time.Time
+	workerID       string
 	outcomeTimeout time.Duration
 	confirmTimeout time.Duration
 }

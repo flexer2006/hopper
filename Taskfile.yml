@@ -5,6 +5,7 @@ vars:
   TEST_FLAGS: -race -count=1 -shuffle=on -covermode=atomic
 
 env:
+  GOTOOLCHAIN: local
   GOTMPDIR: '{{default (printf "%s/.cache/go-tmp" .ROOT_DIR) .GOTMPDIR}}'
 
 tasks:
@@ -37,6 +38,21 @@ tasks:
       - mkdir -p "$GOTMPDIR"
       - PATH="$(go env GOPATH)/bin:$PATH" golangci-lint run --timeout={{.TIMEOUT}} ./...
       - PATH="$(go env GOPATH)/bin:$PATH" go-arch-lint check
+
+  deadcode:
+    cmds:
+      - mkdir -p "$GOTMPDIR"
+      - |
+        out="$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 ./... | grep -v '^internal/testutil/' || true)"
+        if [ -n "$out" ]; then
+          echo "$out"
+          exit 1
+        fi
+
+  vuln:
+    cmds:
+      - mkdir -p "$GOTMPDIR"
+      - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
   test:
     cmds:

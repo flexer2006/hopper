@@ -215,9 +215,10 @@ jobs:
             deploy/hopper.yaml
 
           go build -o /tmp/hopper-ci ./cmd/hopper
-          HOPPER_CONFIG_FILE=deploy/hopper.yaml /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &
+          export HOPPER_CONFIG_FILE=deploy/hopper.yaml
+          /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &
           API_PID=$!
-          HOPPER_CONFIG_FILE=deploy/hopper.yaml /tmp/hopper-ci worker >/tmp/hopper-worker.log 2>&1 &
+          /tmp/hopper-ci worker >/tmp/hopper-worker.log 2>&1 &
           WORKER_PID=$!
 
           for i in $(seq 1 30); do

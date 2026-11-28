@@ -1,6 +1,6 @@
-api_token: "REPLACE_ME.32byte-min_Token~Example!"
-mongo_uri: "mongodb://hopper:REPLACE_ME.Mongo-Pass~Example!@mongo:27017/hopper?replicaSet=rs0&authSource=hopper"
-amqp_uri: "amqp://hopper:REPLACE_ME.Amqp-Pass~Example!@rabbitmq:5672/"
+api_token: "Lab~ApiToken!Demo_k9mN3pQ7rT2wX8yA"
+mongo_uri: "mongodb://mongo:27017/?replicaSet=rs0"
+amqp_uri: "amqp://hopper:H0p~Xr9qW4!mL2vB8nC6-pT3kQ7@rabbitmq:5672/"
 
 http_addr: ":9999"
 api_shutdown_timeout: "10s"
@@ -8,8 +8,8 @@ worker_shutdown_timeout: "30s"
 max_request_bytes: 524288
 max_payload_bytes: 262144
 json_max_depth: 64
-rate_limit_rpm: 100
-rate_limit_burst: 20
+rate_limit_rpm: 12000
+rate_limit_burst: 400
 trust_xff_hops: 1
 
 worker_id: ""

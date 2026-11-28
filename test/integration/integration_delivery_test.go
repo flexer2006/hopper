@@ -215,11 +215,21 @@ func setupE2E(t *testing.T, targetHandler http.Handler) *e2eEnv {
 	delayQ := "int.e2e." + suffix + ".delay.1s"
 	dlqQ := "int.e2e." + suffix + ".dlq"
 
-	if _, err = pubCh.QueueDeclare(mainQ, false, false, false, false, nil); err != nil {
+	declareQueue := func(name string, args amqp.Table) error {
+		if errEx := pubCh.ExchangeDeclare(name, amqp.ExchangeDirect, true, false, false, false, nil); errEx != nil {
+			return errEx
+		}
+		if _, errQu := pubCh.QueueDeclare(name, true, false, false, false, args); errQu != nil {
+			return errQu
+		}
+		return pubCh.QueueBind(name, name, name, false, nil)
+	}
+
+	if err = declareQueue(mainQ, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err = pubCh.QueueDeclare(delayQ, false, false, false, false, amqp.Table{
+	if err = declareQueue(delayQ, amqp.Table{
 		"x-message-ttl":             int32(1000),
 		"x-dead-letter-exchange":    "",
 		"x-dead-letter-routing-key": mainQ,
@@ -227,7 +237,7 @@ func setupE2E(t *testing.T, targetHandler http.Handler) *e2eEnv {
 		t.Fatal(err)
 	}
 
-	if _, err = pubCh.QueueDeclare(dlqQ, false, false, false, false, nil); err != nil {
+	if err = declareQueue(dlqQ, nil); err != nil {
 		t.Fatal(err)
 	}
 

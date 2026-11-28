@@ -172,61 +172,96 @@ jobs:
           cache: true
 
       - name: start-mongo-replicaset
+        shell: bash
         run: |
+          set -Eeuo pipefail
+
           docker run -d --name hopper-ci-mongo -p 27017:27017 \
             mongo:7.0.43@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca \
             mongod --replSet rs0 --bind_ip_all
-          for i in $(seq 1 30); do
-            if docker exec hopper-ci-mongo mongosh --quiet --eval "
-              try {
-                const h = db.hello();
-                if (!h.setName) {
-                  rs.initiate({_id: 'rs0', members: [{_id: 0, host: '127.0.0.1:27017'}]});
-                  quit(1);
-                }
-                quit(h.isWritablePrimary ? 0 : 1);
-              } catch (e) {
-                rs.initiate({_id: 'rs0', members: [{_id: 0, host: '127.0.0.1:27017'}]});
+
+          for i in $(seq 1 60); do
+            if docker exec hopper-ci-mongo mongosh --quiet --eval '
+              const h = db.hello();
+              if (!h.setName) {
+                rs.initiate({_id: "rs0", members: [{_id: 0, host: "127.0.0.1:27017"}]});
                 quit(1);
               }
-            "; then
+              quit(h.isWritablePrimary ? 0 : 1);
+            ' >/dev/null 2>&1; then
               exit 0
             fi
             sleep 1
           done
-          echo "mongo replica set did not become primary" >&2
+
+          echo "Mongo replica set did not become primary" >&2
+          docker logs hopper-ci-mongo >&2 || true
           exit 1
 
       - name: start-hopper-and-run-integration
+        shell: bash
         run: |
+          set -Eeuo pipefail
+
           cleanup() {
+            status=$?
+            if [[ "$status" -ne 0 ]]; then
+              echo "::group::Hopper API log"
+              cat /tmp/hopper-api.log 2>/dev/null || true
+              echo "::endgroup::"
+              echo "::group::Hopper worker log"
+              cat /tmp/hopper-worker.log 2>/dev/null || true
+              echo "::endgroup::"
+              echo "::group::Mongo log"
+              docker logs hopper-ci-mongo 2>/dev/null || true
+              echo "::endgroup::"
+            fi
+
             kill "${API_PID:-}" "${WORKER_PID:-}" 2>/dev/null || true
             rm -f deploy/hopper.yaml /tmp/hopper-ci
             docker rm -f hopper-ci-mongo 2>/dev/null || true
+            return "$status"
           }
           trap cleanup EXIT
 
-          cp deploy/hopper.example.yaml deploy/hopper.yaml
-          sed -i \
-            -e 's|REPLACE_ME.32byte-min_Token~Example!|ci_ephemeral_token_0123456789abcdef012345|' \
-            -e 's|mongodb://hopper:REPLACE_ME.Mongo-Pass~Example!@mongo:27017/hopper?replicaSet=rs0&authSource=hopper|mongodb://127.0.0.1:27017/hopper?replicaSet=rs0\&directConnection=true|' \
-            -e 's|amqp://hopper:REPLACE_ME.Amqp-Pass~Example!@rabbitmq:5672/|amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/|' \
-            -e 's|http_addr: ":9999"|http_addr: ":8080"|' \
-            deploy/hopper.yaml
+          cat > deploy/hopper.yaml <<'YAML'
+          api_token: "ci_ephemeral_token_0123456789abcdef012345"
+          mongo_uri: "mongodb://127.0.0.1:27017/hopper?replicaSet=rs0&directConnection=true"
+          amqp_uri: "amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/"
+          http_addr: ":8080"
+          mongo_database: "hopper"
+          mongo_jobs_collection: "jobs"
+          YAML
+
+          export HOPPER_CONFIG_FILE=deploy/hopper.yaml
 
           go build -o /tmp/hopper-ci ./cmd/hopper
-          export HOPPER_CONFIG_FILE=deploy/hopper.yaml
           /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &
           API_PID=$!
           /tmp/hopper-ci worker >/tmp/hopper-worker.log 2>&1 &
           WORKER_PID=$!
 
-          for i in $(seq 1 30); do
-            if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"; then
+          ready=false
+          for i in $(seq 1 60); do
+            if ! kill -0 "$API_PID" 2>/dev/null; then
+              echo "Hopper API exited during startup" >&2
+              exit 1
+            fi
+            if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+              echo "Hopper worker exited during startup" >&2
+              exit 1
+            fi
+            if curl --fail --silent --show-error http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+              ready=true
               break
             fi
             sleep 1
           done
+
+          if [[ "$ready" != true ]]; then
+            echo "Hopper did not become healthy within 60 seconds" >&2
+            exit 1
+          fi
 
           go test -tags=integration -race -p=1 -parallel=2 -count=1 ./...
 

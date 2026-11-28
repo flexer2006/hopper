@@ -13,18 +13,14 @@ func clampScan(limit int) int {
 		return defaultScanLimit
 	}
 
-	if limit > maxScanLimit {
-		return maxScanLimit
-	}
-
-	return limit
+	return min(limit, maxScanLimit)
 }
 
 func mapIntents(docs []jobDoc) []dispatch.Intent {
-	out := make([]dispatch.Intent, 0, len(docs))
+	out := make([]dispatch.Intent, len(docs))
 
 	for i := range docs {
-		out = append(out, docs[i].intent())
+		out[i] = docs[i].intent()
 	}
 
 	return out

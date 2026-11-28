@@ -232,12 +232,12 @@ func (d *jobDoc) dlqReason() string {
 		}
 
 		switch domain.FailureClass(att.FailureClass) {
+		default:
+			break
 		case domain.ClassTerminalHTTP:
 			return string(domain.ClassTerminalHTTP)
 		case domain.ClassNonRetryableLocal:
 			return string(domain.ClassNonRetryableLocal)
-		default:
-			return dlqReasonExhausted
 		}
 	}
 
@@ -277,14 +277,16 @@ func (d *jobDoc) querySummary() query.Job {
 }
 
 func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
+	var data []byte
+
 	switch raw.Type {
 	case bson.TypeBinary:
-		_, data, ok := raw.BinaryOK()
+		_, binary, ok := raw.BinaryOK()
 		if !ok {
 			return nil, ErrPayload
 		}
 
-		return validateJSONObject(data)
+		data = binary
 
 	case bson.TypeString:
 		str, ok := raw.StringValueOK()
@@ -292,7 +294,7 @@ func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
 			return nil, ErrPayload
 		}
 
-		return validateJSONObject([]byte(str))
+		data = []byte(str)
 
 	case bson.TypeEmbeddedDocument:
 		doc, ok := raw.DocumentOK()
@@ -300,25 +302,25 @@ func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
 			return nil, ErrPayload
 		}
 
-		ext, err := bson.MarshalExtJSON(doc, false, false)
+		extJSON, err := bson.MarshalExtJSON(doc, false, false)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrPayload, err)
 		}
 
-		return validateJSONObject(ext)
+		data = extJSON
 
 	default:
 		return nil, ErrPayload
 	}
+
+	return validateJSONObject(data)
 }
 
 func queryAttempts(rows []attemptDoc) []query.Attempt {
-	out := make([]query.Attempt, 0, len(rows))
+	out := make([]query.Attempt, len(rows))
 
-	for i := range rows {
-		row := rows[i]
-
-		out = append(out, query.Attempt{
+	for i, row := range rows {
+		out[i] = query.Attempt{
 			At:           row.At,
 			Error:        row.Error,
 			Outcome:      row.Outcome,
@@ -327,36 +329,32 @@ func queryAttempts(rows []attemptDoc) []query.Attempt {
 			Number:       row.Number,
 			DurationMS:   row.DurationMS,
 			StatusCode:   row.StatusCode,
-		})
+		}
 	}
 
 	return out
 }
 
 func queryReplays(rows []replayDoc) []query.ReplayEvent {
-	out := make([]query.ReplayEvent, 0, len(rows))
+	out := make([]query.ReplayEvent, len(rows))
 
-	for i := range rows {
-		row := rows[i]
-
-		out = append(out, query.ReplayEvent{
+	for i, row := range rows {
+		out[i] = query.ReplayEvent{
 			At:        row.At,
 			By:        row.By,
 			FromCycle: row.FromCycle,
 			ToCycle:   row.ToCycle,
-		})
+		}
 	}
 
 	return out
 }
 
 func domainAttemptRows(rows []attemptDoc) []domain.Attempt {
-	out := make([]domain.Attempt, 0, len(rows))
+	out := make([]domain.Attempt, len(rows))
 
-	for i := range rows {
-		row := rows[i]
-
-		out = append(out, domain.Attempt{
+	for i, row := range rows {
+		out[i] = domain.Attempt{
 			At:           row.At,
 			Error:        row.Error,
 			Outcome:      domain.Outcome(row.Outcome),
@@ -365,19 +363,17 @@ func domainAttemptRows(rows []attemptDoc) []domain.Attempt {
 			Number:       row.Number,
 			DurationMS:   row.DurationMS,
 			StatusCode:   row.StatusCode,
-		})
+		}
 	}
 
 	return out
 }
 
 func mapAttempts(rows []domain.Attempt) []attemptDoc {
-	out := make([]attemptDoc, 0, len(rows))
+	out := make([]attemptDoc, len(rows))
 
-	for i := range rows {
-		row := rows[i]
-
-		out = append(out, attemptDoc{
+	for i, row := range rows {
+		out[i] = attemptDoc{
 			At:           row.At,
 			Error:        row.Error,
 			Outcome:      string(row.Outcome),
@@ -386,7 +382,7 @@ func mapAttempts(rows []domain.Attempt) []attemptDoc {
 			Number:       row.Number,
 			DurationMS:   row.DurationMS,
 			StatusCode:   row.StatusCode,
-		})
+		}
 	}
 
 	return out

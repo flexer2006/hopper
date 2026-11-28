@@ -202,12 +202,15 @@ func ready(ctx context.Context, client readyClient, opts Options) (*Store, error
 	jobs := new(mongoColl)
 	jobs.coll = client.collection(opts.Database, opts.Collection)
 
-	store := new(Store)
-	store.coll = jobs
-	store.now = func() time.Time { return time.Now().UTC() }
-	store.newFence = randomFence
-	store.lease = opts.Lease
-	store.client = client
+	store := new(Store{
+		coll: jobs,
+		now: func() time.Time {
+			return time.Now().UTC()
+		},
+		newFence: randomFence,
+		lease:    opts.Lease,
+		client:   client,
+	})
 
 	return store, nil
 }

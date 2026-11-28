@@ -162,13 +162,15 @@ func (s *Store) Replay(ctx context.Context, rec replay.Request) (replay.Result, 
 		return replay.Result{}, err
 	}
 
-	return replay.Result{
+	res := replay.Result{
 		ID:         doc.ID,
 		Status:     domain.Status(doc.Status),
 		Cycle:      doc.Cycle,
 		Generation: doc.Dispatch.Generation,
 		Accepted:   false,
-	}, nil
+	}
+
+	return res, nil
 }
 
 func (s *Store) ListDead(ctx context.Context, limit int) ([]query.Job, error) {
@@ -176,18 +178,17 @@ func (s *Store) ListDead(ctx context.Context, limit int) ([]query.Job, error) {
 		limit = query.DefaultListLimit
 	}
 
-	if limit > query.DefaultListLimit {
-		limit = query.DefaultListLimit
-	}
+	limit = min(limit, query.DefaultListLimit)
 
 	docs, err := s.coll.listDead(ctx, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]query.Job, 0, len(docs))
+	out := make([]query.Job, len(docs))
+
 	for i := range docs {
-		out = append(out, docs[i].querySummary())
+		out[i] = docs[i].querySummary()
 	}
 
 	return out, nil
@@ -217,7 +218,7 @@ func (s *Store) Close(ctx context.Context) error {
 }
 
 func capClaimOut(intent *dispatch.Intent) deliver.ClaimOut {
-	return deliver.ClaimOut{
+	out := deliver.ClaimOut{
 		Payload:     nil,
 		PayloadErr:  nil,
 		CapIntent:   intent,
@@ -231,6 +232,8 @@ func capClaimOut(intent *dispatch.Intent) deliver.ClaimOut {
 		MaxAttempts: 0,
 		Generation:  0,
 	}
+
+	return out
 }
 
 func (s *Store) claimAfterMiss(ctx context.Context, in deliver.ClaimIn, fence string) (deliver.ClaimOut, error) {

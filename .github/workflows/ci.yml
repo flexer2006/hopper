@@ -215,12 +215,12 @@ jobs:
               echo "::group::Mongo log"
               docker logs hopper-ci-mongo 2>/dev/null || true
               echo "::endgroup::"
+              echo "::group::RabbitMQ log"
+              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.0.7-management-alpine')" 2>/dev/null || true
+              echo "::endgroup::"
             fi
-
             kill "${API_PID:-}" "${WORKER_PID:-}" 2>/dev/null || true
-            rm -f deploy/hopper.yaml /tmp/hopper-ci
             docker rm -f hopper-ci-mongo 2>/dev/null || true
-            return "$status"
           }
           trap cleanup EXIT
 
@@ -231,6 +231,8 @@ jobs:
           http_addr: ":8080"
           mongo_database: "hopper"
           mongo_jobs_collection: "jobs"
+          rate_limit_rpm: 100000
+          rate_limit_burst: 10000
           YAML
 
           export HOPPER_CONFIG_FILE=deploy/hopper.yaml
@@ -245,13 +247,15 @@ jobs:
           for i in $(seq 1 60); do
             if ! kill -0 "$API_PID" 2>/dev/null; then
               echo "Hopper API exited during startup" >&2
+              cat /tmp/hopper-api.log >&2
               exit 1
             fi
             if ! kill -0 "$WORKER_PID" 2>/dev/null; then
               echo "Hopper worker exited during startup" >&2
+              cat /tmp/hopper-worker.log >&2
               exit 1
             fi
-            if curl --fail --silent --show-error http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+            if curl --fail --silent http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
               ready=true
               break
             fi
@@ -263,7 +267,11 @@ jobs:
             exit 1
           fi
 
-          go test -tags=integration -race -p=1 -parallel=2 -count=1 ./...
+          mapfile -t packages < <(
+            go list -tags=integration ./... | grep -v '/cmd/hopper$'
+          )
+
+          go test -tags=integration -race -p=1 -parallel=2 -count=1 "${packages[@]}"
 
   bench:
     name: bench

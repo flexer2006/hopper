@@ -2,7 +2,6 @@ package persistmem_test
 
 import (
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -13,13 +12,9 @@ import (
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
 	"github.com/flexer2006/hopper/internal/persist"
+	"github.com/flexer2006/hopper/internal/testutil"
 	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
-
-type frozenClock struct {
-	ts time.Time
-	mu sync.Mutex
-}
 
 const (
 	testJobID  = "aaaaaaaaaaaaaaaaaaaaaaaa"
@@ -32,22 +27,8 @@ const (
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
-func newClock() *frozenClock {
-	return &frozenClock{ts: time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)}
-}
-
-func (c *frozenClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.ts
-}
-
-func (c *frozenClock) add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.ts = c.ts.Add(d)
+func newClock() *testutil.FrozenClock {
+	return testutil.NewFrozenClock(testutil.BaseTime())
 }
 
 func testRecord(id, key string, maxAttempts int) enqueue.Record {
@@ -66,7 +47,7 @@ func TestPersistMemPayloadLosslessAndPendingSettlement(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 
 	raw := `{"id":9007199254740993,"dec":0.100000000000000005}`
 	rec := testRecord(testJobID, testKey, 5)
@@ -129,7 +110,7 @@ func TestPersistMemOutcomeGenerationAndMissingReturnsStaleFence(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 
 	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		ID:         testJobID,
@@ -164,7 +145,7 @@ func TestPersistMemPromoteNotDueAndDeadIntentReason(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 
 	if err := st.Insert(t.Context(), testRecord(testJobID, testKey, 5)); err != nil {
 		t.Fatal(err)
@@ -196,7 +177,7 @@ func TestPersistMemPromoteNotDueAndDeadIntentReason(t *testing.T) {
 		t.Fatalf("PromoteDueRetry before due err = %v, want ErrRetryNotDue", err)
 	}
 
-	clk.add(11 * time.Second)
+	clk.Add(11 * time.Second)
 
 	promoted, err := st.PromoteDueRetry(t.Context(), testJobID, 2)
 	if err != nil {
@@ -213,7 +194,7 @@ func TestPersistMemPromoteNotDueAndDeadIntentReason(t *testing.T) {
 
 	deadIntent, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		Attempts: []domain.Attempt{{
-			At:           clk.now(),
+			At:           clk.Now(),
 			Outcome:      domain.OutcomeFailure,
 			FailureClass: domain.ClassTerminalHTTP,
 			Cycle:        out.Cycle,
@@ -239,13 +220,13 @@ func TestPersistMemPendingSortedByCreatedAtAndCapIntent(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, time.Second)
+	st := persistmem.New(clk.Now, time.Second)
 
 	if err := st.Insert(t.Context(), testRecord(testJobID2, "k2", 1)); err != nil {
 		t.Fatal(err)
 	}
 
-	clk.add(time.Second)
+	clk.Add(time.Second)
 
 	if err := st.Insert(t.Context(), testRecord(testJobID, testKey, 1)); err != nil {
 		t.Fatal(err)
@@ -264,7 +245,7 @@ func TestPersistMemPendingSortedByCreatedAtAndCapIntent(t *testing.T) {
 			t.Fatal(claimErr)
 		}
 
-		clk.add(2 * time.Second)
+		clk.Add(2 * time.Second)
 
 		ok, recErr := st.RecoverExpiredLease(t.Context(), testJobID)
 		if recErr != nil {

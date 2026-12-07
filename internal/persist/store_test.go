@@ -18,13 +18,9 @@ import (
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/query"
 	"github.com/flexer2006/hopper/internal/replay"
+	"github.com/flexer2006/hopper/internal/testutil"
 	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
-
-type frozenClock struct {
-	ts time.Time
-	mu sync.Mutex
-}
 
 const (
 	testJobID  = "aaaaaaaaaaaaaaaaaaaaaaaa"
@@ -36,34 +32,20 @@ const (
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 
-func newClock(t *testing.T) *frozenClock {
+func newClock(t *testing.T) *testutil.FrozenClock {
 	t.Helper()
 
-	return &frozenClock{ts: time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)}
+	return testutil.NewFrozenClock(testutil.BaseTime())
 }
 
-func (c *frozenClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.ts
-}
-
-func (c *frozenClock) add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.ts = c.ts.Add(d)
-}
-
-func newStore(t *testing.T, clk *frozenClock, lease time.Duration) *persistmem.Store {
+func newStore(t *testing.T, clk *testutil.FrozenClock, lease time.Duration) *persistmem.Store {
 	t.Helper()
 
 	if clk == nil {
 		clk = newClock(t)
 	}
 
-	return persistmem.New(clk.now, lease)
+	return persistmem.New(clk.Now, lease)
 }
 
 func testRecord(id, key string, maxAttempts int) enqueue.Record {
@@ -300,7 +282,7 @@ func TestRetryOutcomeNotBeforeAndGenerationCAS(t *testing.T) {
 		t.Fatalf("Claim() before due err = %v, want ErrNotDue", err)
 	}
 
-	clk.add(2 * time.Second)
+	clk.Add(2 * time.Second)
 	out = mustClaim(t, st)
 	if out.Attempt != 2 {
 		t.Fatalf("retry Claim() attempt = %d", out.Attempt)
@@ -356,7 +338,7 @@ func TestDeliveryStartsCap(t *testing.T) {
 
 	for range 4 {
 		_ = mustClaim(t, st)
-		clk.add(2 * time.Second)
+		clk.Add(2 * time.Second)
 		ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -397,7 +379,7 @@ func TestRecoverExpiredLeaseFakeClock(t *testing.T) {
 		t.Fatalf("unexpired recover ok=%v err=%v", ok, err)
 	}
 
-	clk.add(31 * time.Second)
+	clk.Add(31 * time.Second)
 	ok, err = st.RecoverExpiredLease(t.Context(), testJobID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -443,7 +425,7 @@ func TestClaimVsExpiredLeaseRecoverRace(t *testing.T) {
 		mustInsert(t, st, testRecord(testJobID, testKey, 5))
 		mustClaim(t, st)
 
-		clk.add(31 * time.Second)
+		clk.Add(31 * time.Second)
 
 		var wg sync.WaitGroup
 
@@ -742,7 +724,7 @@ func TestClaimExpiredLeaseSkip(t *testing.T) {
 	mustInsert(t, st, testRecord(testJobID, testKey, 5))
 	mustClaim(t, st)
 
-	clk.add(2 * time.Second)
+	clk.Add(2 * time.Second)
 
 	_, err := st.Claim(t.Context(), deliver.ClaimIn{ID: testJobID, WorkerID: testWorker})
 	if !errors.Is(err, persist.ErrNotRunning) {
@@ -773,7 +755,7 @@ func TestOutcomeRecordsAttempts(t *testing.T) {
 	out := mustClaim(t, st)
 	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		Attempts: []domain.Attempt{{
-			At:         time.Now().UTC(),
+			At:         testutil.BaseTime(),
 			Outcome:    domain.OutcomeSuccess,
 			Cycle:      0,
 			Number:     1,
@@ -883,7 +865,7 @@ func TestListDeadOrderAndClamp(t *testing.T) {
 		}
 
 		newest = id
-		clk.add(time.Second)
+		clk.Add(time.Second)
 	}
 
 	items, err := st.ListDead(t.Context(), 100)
@@ -928,7 +910,7 @@ func TestReplayResetsCountersAndHistory(t *testing.T) {
 
 	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 		Attempts: []domain.Attempt{{
-			At:         time.Now().UTC(),
+			At:         testutil.BaseTime(),
 			Error:      "gone",
 			Outcome:    domain.OutcomeFailure,
 			Cycle:      0,

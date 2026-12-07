@@ -17,6 +17,7 @@ import (
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
 	"github.com/flexer2006/hopper/internal/replay"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 type findOneCall struct {
@@ -25,9 +26,8 @@ type findOneCall struct {
 }
 
 type findAndUpdateCall struct {
-	opts   options.FindOneAndUpdateOptions
-	filter any
-	update any
+	opts           options.FindOneAndUpdateOptions
+	filter, update any
 }
 
 type findAllCall struct {
@@ -162,19 +162,19 @@ func (f *fakeDriverColl) findAll(
 }
 
 func newStoreWithDriver(drv *fakeDriverColl) *Store {
-	return &Store{
-		coll:     &mongoColl{coll: drv},
+	return new(Store{
+		coll:     new(mongoColl{coll: drv}),
 		client:   nil,
-		now:      func() time.Time { return time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC) },
+		now:      testutil.BaseTime,
 		newFence: randomFence,
 		lease:    defaultLease,
-	}
+	})
 }
 
-func sampleJobDoc(t *testing.T, payload []byte) jobDoc {
-	t.Helper()
+const testWorker = "w1"
 
-	doc, err := insertDoc(enqueue.Record{
+func sampleRecord(payload []byte) enqueue.Record {
+	return enqueue.Record{
 		Payload:     payload,
 		ID:          "aaaaaaaaaaaaaaaaaaaaaaaa",
 		Target:      "https://example.com/hook",
@@ -182,7 +182,13 @@ func sampleJobDoc(t *testing.T, payload []byte) jobDoc {
 		RequestHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 		Type:        domain.TypeHTTPPost,
 		MaxAttempts: 5,
-	}, time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC))
+	}
+}
+
+func sampleJobDoc(t *testing.T, payload []byte) jobDoc {
+	t.Helper()
+
+	doc, err := insertDoc(sampleRecord(payload), testutil.BaseTime())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +247,7 @@ func TestMongoStorePayloadLosslessAndErrors(t *testing.T) {
 		t.Fatalf("Get() payload = %s, want %s", got.Payload, rawPayload)
 	}
 
-	claimed, err := st.Claim(t.Context(), deliver.ClaimIn{ID: doc.ID, WorkerID: "w1"})
+	claimed, err := st.Claim(t.Context(), deliver.ClaimIn{ID: doc.ID, WorkerID: testWorker})
 	if err != nil {
 		t.Fatalf("Claim() err = %v", err)
 	}
@@ -317,7 +323,7 @@ func TestPayloadJSONLegacyAndErrorHandling(t *testing.T) {
 		t.Fatalf("Get() corrupt payload err = %v, want ErrPayload", getErr)
 	}
 
-	claimOut, claimErr := st.Claim(t.Context(), deliver.ClaimIn{ID: badDoc.ID, WorkerID: "w1"})
+	claimOut, claimErr := st.Claim(t.Context(), deliver.ClaimIn{ID: badDoc.ID, WorkerID: testWorker})
 	if claimErr != nil {
 		t.Fatalf("Claim() err = %v", claimErr)
 	}
@@ -461,7 +467,7 @@ func TestClaimAfterMissRetriesCapDeadAndPopulatesCapIntent(t *testing.T) {
 		t.Parallel()
 
 		st := newStoreWithDriver(claimRetryDriver(3, capDoc))
-		out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: capDoc.ID, WorkerID: "w1"})
+		out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: capDoc.ID, WorkerID: testWorker})
 		if !errors.Is(err, domain.ErrDeliveryCap) {
 			t.Fatalf("Claim() err = %v, want ErrDeliveryCap", err)
 		}
@@ -489,7 +495,7 @@ func TestClaimAfterMissRetriesCapDeadAndPopulatesCapIntent(t *testing.T) {
 		}
 
 		st := newStoreWithDriver(drv)
-		out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: capDoc.ID, WorkerID: "w1"})
+		out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: capDoc.ID, WorkerID: testWorker})
 		if !errors.Is(err, domain.ErrDeliveryCap) {
 			t.Fatalf("Claim() err = %v, want ErrDeliveryCap", err)
 		}
@@ -507,7 +513,7 @@ func TestClaimAfterMissRetriesCapDeadAndPopulatesCapIntent(t *testing.T) {
 		running.FenceToken = "f1"
 
 		st := newStoreWithDriver(claimRetryDriver(2, running))
-		out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: running.ID, WorkerID: "w1"})
+		out, err := st.Claim(t.Context(), deliver.ClaimIn{ID: running.ID, WorkerID: testWorker})
 		if err != nil {
 			t.Fatalf("Claim() err = %v", err)
 		}
@@ -541,7 +547,7 @@ func TestClaimAfterMissRetriesCapDeadAndPopulatesCapIntent(t *testing.T) {
 		}
 
 		st := newStoreWithDriver(drv)
-		_, err := st.Claim(t.Context(), deliver.ClaimIn{ID: capDoc.ID, WorkerID: "w1"})
+		_, err := st.Claim(t.Context(), deliver.ClaimIn{ID: capDoc.ID, WorkerID: testWorker})
 		if !errors.Is(err, ErrLeaseHeld) {
 			t.Fatalf("Claim() err = %v, want ErrLeaseHeld", err)
 		}
@@ -556,22 +562,14 @@ func TestMongoCollOperationsAndErrorBranches(t *testing.T) {
 	t.Run("insert and byProducerKey", func(t *testing.T) {
 		t.Parallel()
 
-		drv := &fakeDriverColl{
+		drv := new(fakeDriverColl{
 			findOneFn: func(_ any, _ options.FindOneOptions) (jobDoc, error) {
 				return doc, nil
 			},
-		}
+		})
 		st := newStoreWithDriver(drv)
 
-		if err := st.Insert(t.Context(), enqueue.Record{
-			Payload:     []byte(`{"x":1}`),
-			ID:          doc.ID,
-			Target:      doc.Target,
-			ProducerKey: doc.ProducerKey,
-			RequestHash: doc.RequestHash,
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 5,
-		}); err != nil {
+		if err := st.Insert(t.Context(), sampleRecord([]byte(`{"x":1}`))); err != nil {
 			t.Fatal(err)
 		}
 
@@ -591,7 +589,7 @@ func TestMongoCollOperationsAndErrorBranches(t *testing.T) {
 	t.Run("outcome returns Intent and maps ErrStaleFence", func(t *testing.T) {
 		t.Parallel()
 
-		nb := time.Date(2026, 9, 1, 12, 1, 0, 0, time.UTC)
+		nb := testutil.BaseTime().Add(time.Minute)
 		retryDoc := sampleJobDoc(t, nil)
 		retryDoc.Status = string(domain.StatusQueued)
 		retryDoc.Dispatch = dispatchDoc{
@@ -602,11 +600,11 @@ func TestMongoCollOperationsAndErrorBranches(t *testing.T) {
 			NotBefore:  &nb,
 		}
 
-		drv := &fakeDriverColl{
+		drv := new(fakeDriverColl{
 			findAndUpdateFn: func(_, _ any, _ options.FindOneAndUpdateOptions) (jobDoc, error) {
 				return retryDoc, nil
 			},
-		}
+		})
 		st := newStoreWithDriver(drv)
 
 		intent, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
@@ -655,11 +653,11 @@ func TestMongoCollOperationsAndErrorBranches(t *testing.T) {
 	t.Run("promoteDueRetry ErrRetryNotDue and StartHealing", func(t *testing.T) {
 		t.Parallel()
 
-		drv := &fakeDriverColl{
+		drv := new(fakeDriverColl{
 			findOneFn: func(_ any, _ options.FindOneOptions) (jobDoc, error) {
 				return doc, nil
 			},
-		}
+		})
 		st := newStoreWithDriver(drv)
 
 		_, err := st.PromoteDueRetry(t.Context(), doc.ID, 2)
@@ -688,7 +686,7 @@ func TestMongoCollOperationsAndErrorBranches(t *testing.T) {
 	t.Run("markPublished recoverLease replay skipReason", func(t *testing.T) {
 		t.Parallel()
 
-		drv := &fakeDriverColl{}
+		drv := new(fakeDriverColl{})
 		st := newStoreWithDriver(drv)
 
 		drv.findOneFn = func(_ any, _ options.FindOneOptions) (jobDoc, error) {
@@ -734,7 +732,7 @@ func TestMongoStoreValidationAndErrorPaths(t *testing.T) {
 	t.Parallel()
 
 	driverErr := errors.New("network timeout")
-	drv := &fakeDriverColl{
+	drv := new(fakeDriverColl{
 		insertErr: driverErr,
 		findOneFn: func(_ any, _ options.FindOneOptions) (jobDoc, error) {
 			return jobDoc{}, driverErr
@@ -745,18 +743,11 @@ func TestMongoStoreValidationAndErrorPaths(t *testing.T) {
 		findAllFn: func(_ any, _ options.FindOptions) ([]jobDoc, error) {
 			return nil, driverErr
 		},
-	}
+	})
 	st := newStoreWithDriver(drv)
 
-	rec := enqueue.Record{
-		Payload:     []byte(`{"ok":true}`),
-		ID:          "aaaaaaaaaaaaaaaaaaaaaaaa",
-		Target:      "https://example.com/hook",
-		ProducerKey: "idem-1",
-		RequestHash: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		Type:        domain.TypeHTTPPost,
-		MaxAttempts: 5,
-	}
+	rec := sampleRecord([]byte(`{"ok":true}`))
+	rec.ProducerKey = "idem-1"
 
 	badID := rec
 	badID.ID = "bad"
@@ -814,7 +805,7 @@ func TestMongoStoreValidationAndErrorPaths(t *testing.T) {
 		t.Fatalf("Claim empty worker err = %v", err)
 	}
 
-	if _, err := st.Claim(t.Context(), deliver.ClaimIn{ID: rec.ID, WorkerID: "w1"}); !errors.Is(err, driverErr) {
+	if _, err := st.Claim(t.Context(), deliver.ClaimIn{ID: rec.ID, WorkerID: testWorker}); !errors.Is(err, driverErr) {
 		t.Fatalf("Claim driver err = %v", err)
 	}
 
@@ -897,7 +888,7 @@ func TestMongoStoreValidationAndErrorPaths(t *testing.T) {
 func TestDocumentAttemptsAndDLQReason(t *testing.T) {
 	t.Parallel()
 
-	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	now := testutil.BaseTime()
 	doc := sampleJobDoc(t, nil)
 	doc.Cycle = 2
 	doc.Dispatch = dispatchDoc{Intent: dispatch.IntentDLQ, Queue: domain.QueueDLQ, Cycle: 2}

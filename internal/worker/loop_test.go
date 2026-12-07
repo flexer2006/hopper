@@ -26,14 +26,10 @@ import (
 	"github.com/flexer2006/hopper/internal/enqueue"
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/query"
+	"github.com/flexer2006/hopper/internal/testutil"
 	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 	"github.com/flexer2006/hopper/internal/worker"
 )
-
-type frozenClock struct {
-	ts time.Time
-	mu sync.Mutex
-}
 
 type memDelivery struct {
 	ackErr  error
@@ -103,20 +99,6 @@ var (
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
-
-func (c *frozenClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.ts
-}
-
-func (c *frozenClock) add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.ts = c.ts.Add(d)
-}
 
 func (d *memDelivery) Body() []byte { return d.body }
 
@@ -259,11 +241,13 @@ func (f *failCommit) CommitOutcome(_ context.Context, _ deliver.OutcomeIn) (disp
 	return dispatch.Intent{}, errors.New("mongo down")
 }
 
-func newClock() *frozenClock {
-	return new(frozenClock{ts: time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)})
+func newClock() *testutil.FrozenClock {
+	return testutil.NewFrozenClock(testutil.BaseTime())
 }
 
-func newStore(clk *frozenClock) *persistmem.Store { return persistmem.New(clk.now, 30*time.Second) }
+func newStore(clk *testutil.FrozenClock) *persistmem.Store {
+	return persistmem.New(clk.Now, 30*time.Second)
+}
 
 func mustInsert(t *testing.T, st *persistmem.Store, maxAttempts int) {
 	t.Helper()
@@ -299,13 +283,13 @@ func newWorker(
 	client deliver.HTTP,
 	aux worker.AuxiliaryDLQ,
 	pub deliver.OutboxPublisher,
-	clk *frozenClock,
+	clk *testutil.FrozenClock,
 	id string,
 ) *worker.Worker {
 	t.Helper()
 
 	return worker.New(jobs, client, pub, aux, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     id,
 	})
@@ -325,14 +309,14 @@ func getJob(t *testing.T, st *persistmem.Store) query.Job {
 func assertCommitFailNoAck(
 	t *testing.T,
 	st *persistmem.Store,
-	clk *frozenClock,
+	clk *testutil.FrozenClock,
 	httpStub *stubHTTP,
 	deliv *memDelivery,
 ) {
 	t.Helper()
 
 	wkr := worker.New(&failCommit{Store: st}, httpStub, &recOutbox{}, nil, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "w1",
 	})
@@ -413,7 +397,7 @@ func TestProcessLogsOmitPayloadATSEC09(t *testing.T) {
 
 	httpStub := &stubHTTP{code: http.StatusOK}
 	wkr := worker.New(st, httpStub, &recOutbox{}, nil, zap.New(core), worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "w1",
 	})
@@ -975,7 +959,7 @@ func TestProcessCommitFailThenRecoverDuplicatesPOST(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, time.Millisecond)
+	st := persistmem.New(clk.Now, time.Millisecond)
 
 	mustInsert(t, st, 5)
 
@@ -988,7 +972,7 @@ func TestProcessCommitFailThenRecoverDuplicatesPOST(t *testing.T) {
 		t.Fatalf("posts = %d, want 1 before recover", httpStub.n.Load())
 	}
 
-	clk.add(2 * time.Millisecond)
+	clk.Add(2 * time.Millisecond)
 
 	ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
 	if err != nil {
@@ -1345,7 +1329,7 @@ func TestProcessDeliveryCapRealStoreATDELIV01(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, time.Millisecond)
+	st := persistmem.New(clk.Now, time.Millisecond)
 
 	mustInsert(t, st, 1)
 
@@ -1354,7 +1338,7 @@ func TestProcessDeliveryCapRealStoreATDELIV01(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		clk.add(2 * time.Millisecond)
+		clk.Add(2 * time.Millisecond)
 
 		ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
 		if err != nil {
@@ -1391,7 +1375,7 @@ func TestProcessCrashRecoveryReusesOutboundKeyATIDEM07(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, time.Millisecond)
+	st := persistmem.New(clk.Now, time.Millisecond)
 
 	mustInsert(t, st, 5)
 
@@ -1399,7 +1383,7 @@ func TestProcessCrashRecoveryReusesOutboundKeyATIDEM07(t *testing.T) {
 	first := &memDelivery{body: jobBody(t)}
 
 	w1 := worker.New(&failCommit{Store: st}, httpRec, &recOutbox{}, nil, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "w1",
 	})
@@ -1411,7 +1395,7 @@ func TestProcessCrashRecoveryReusesOutboundKeyATIDEM07(t *testing.T) {
 		t.Fatalf("expected commit failure before ack, err=%v acked=%v", err, first.acked.Load())
 	}
 
-	clk.add(2 * time.Millisecond)
+	clk.Add(2 * time.Millisecond)
 
 	ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
 	if err != nil {

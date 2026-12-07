@@ -36,11 +36,11 @@ func (s *seqHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPRe
 
 func BenchmarkProcessSuccess(b *testing.B) {
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 
 	httpStub := &stubHTTP{code: http.StatusOK}
 	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "bench",
 	})
@@ -85,10 +85,10 @@ func TestDelayBucketRouting(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 	httpStub := &seqHTTP{codes: []int{http.StatusInternalServerError, http.StatusInternalServerError, http.StatusOK}}
 	wkr := worker.New(st, httpStub, nil, &stubAux{}, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "w2",
 	})
@@ -127,7 +127,7 @@ func TestDelayBucketRouting(t *testing.T) {
 		t.Fatalf("after 500 #1 pending=%+v err=%v", pending, err)
 	}
 
-	clk.add(time.Second)
+	clk.Add(time.Second)
 	d2 := &memDelivery{body: body}
 	err = wkr.Process(t.Context(), d2)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestDelayBucketRouting(t *testing.T) {
 		t.Fatalf("after 500 #2 pending=%+v err=%v", pending, err)
 	}
 
-	clk.add(2 * time.Second)
+	clk.Add(2 * time.Second)
 	d3 := &memDelivery{body: body}
 	err = wkr.Process(t.Context(), d3)
 	if err != nil {
@@ -173,11 +173,11 @@ func TestWorkerRSSBudgetATBENCH02(t *testing.T) { //nolint:paralleltest // proce
 	)
 
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 
 	httpStub := &stubHTTP{code: http.StatusOK}
 	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "w3",
 	})

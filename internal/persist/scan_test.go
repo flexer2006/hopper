@@ -9,15 +9,29 @@ import (
 	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/testutil"
+	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
+
+const (
+	scanTestLease = 30 * time.Second
+	secondJobID   = "cccccccccccccccccccccccc"
+	secondKey     = "idem-2"
+)
+
+func newSeededStore(t *testing.T) (*testutil.FrozenClock, *persistmem.Store) {
+	t.Helper()
+
+	clk := newClock(t)
+	st := newStore(t, clk, scanTestLease)
+	mustInsert(t, st, testRecord(testJobID, testKey, 5))
+
+	return clk, st
+}
 
 func TestListPendingAndPromoteDueRetry(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
-
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
+	clk, st := newSeededStore(t)
 
 	pending, err := st.ListPending(t.Context(), 8)
 	if err != nil {
@@ -40,7 +54,7 @@ func TestListPendingAndPromoteDueRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clk.add(2 * time.Second)
+	clk.Add(2 * time.Second)
 
 	next, err := st.PromoteDueRetry(t.Context(), testJobID, 2)
 	if err != nil {
@@ -59,17 +73,14 @@ func TestListPendingAndPromoteDueRetry(t *testing.T) {
 func TestListDueHealingAndStartHealing(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
-
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
+	clk, st := newSeededStore(t)
 
 	err := st.MarkPublished(t.Context(), testJobID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	early, err := st.ListDueHealing(t.Context(), 30*time.Second, 8)
+	early, err := st.ListDueHealing(t.Context(), scanTestLease, 8)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -77,9 +88,9 @@ func TestListDueHealingAndStartHealing(t *testing.T) {
 		t.Fatalf("ListDueHealing() before age = %+v err=%v", early, err)
 	}
 
-	clk.add(30 * time.Second)
+	clk.Add(scanTestLease)
 
-	due, err := st.ListDueHealing(t.Context(), 30*time.Second, 8)
+	due, err := st.ListDueHealing(t.Context(), scanTestLease, 8)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -87,7 +98,7 @@ func TestListDueHealingAndStartHealing(t *testing.T) {
 		t.Fatalf("ListDueHealing() = %+v err=%v", due, err)
 	}
 
-	next, err := st.StartHealing(t.Context(), testJobID, 1, 30*time.Second)
+	next, err := st.StartHealing(t.Context(), testJobID, 1, scanTestLease)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -95,7 +106,7 @@ func TestListDueHealingAndStartHealing(t *testing.T) {
 		t.Fatalf("StartHealing() = %+v err=%v", next, err)
 	}
 
-	_, err = st.StartHealing(t.Context(), testJobID, 1, 30*time.Second)
+	_, err = st.StartHealing(t.Context(), testJobID, 1, scanTestLease)
 	if !errors.Is(err, dispatch.ErrNotFound) {
 		t.Fatalf("second heal err = %v", err)
 	}
@@ -104,14 +115,11 @@ func TestListDueHealingAndStartHealing(t *testing.T) {
 func TestListDueHealingSkipsPendingDispatch(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
+	clk, st := newSeededStore(t)
 
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
+	clk.Add(scanTestLease)
 
-	clk.add(30 * time.Second)
-
-	due, err := st.ListDueHealing(t.Context(), 30*time.Second, 8)
+	due, err := st.ListDueHealing(t.Context(), scanTestLease, 8)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -123,24 +131,21 @@ func TestListDueHealingSkipsPendingDispatch(t *testing.T) {
 func TestStartHealingWrongGenerationWhileEligible(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
-
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
+	clk, st := newSeededStore(t)
 
 	err := st.MarkPublished(t.Context(), testJobID, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	clk.add(30 * time.Second)
+	clk.Add(scanTestLease)
 
-	_, err = st.StartHealing(t.Context(), testJobID, 2, 30*time.Second)
+	_, err = st.StartHealing(t.Context(), testJobID, 2, scanTestLease)
 	if !errors.Is(err, dispatch.ErrNotFound) {
 		t.Fatalf("wrong gen heal err = %v, want ErrNotFound", err)
 	}
 
-	next, err := st.StartHealing(t.Context(), testJobID, 1, 30*time.Second)
+	next, err := st.StartHealing(t.Context(), testJobID, 1, scanTestLease)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -152,50 +157,31 @@ func TestStartHealingWrongGenerationWhileEligible(t *testing.T) {
 func TestListPendingClampsLimit(t *testing.T) {
 	t.Parallel()
 
-	st := newStore(t, nil, 30*time.Second)
+	_, st := newSeededStore(t)
+	mustInsert(t, st, testRecord(secondJobID, secondKey, 5))
 
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
-	mustInsert(t, st, testRecord("cccccccccccccccccccccccc", "idem-2", 5))
-
-	got, err := st.ListPending(t.Context(), 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("ListPending(1) = %+v err=%v", got, err)
-	}
-
-	got, err = st.ListPending(t.Context(), 0)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("ListPending(0) = %+v err=%v", got, err)
-	}
-
-	got, err = st.ListPending(t.Context(), 4096)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(got) != 2 {
-		t.Fatalf("ListPending(4096) = %+v err=%v", got, err)
+	for _, tc := range [...]struct{ limit, want int }{{1, 1}, {0, 2}, {4096, 2}} {
+		got, err := st.ListPending(t.Context(), tc.limit)
+		if err != nil {
+			t.Fatalf("ListPending(%d) unexpected error: %v", tc.limit, err)
+		}
+		if len(got) != tc.want {
+			t.Fatalf("ListPending(%d) = %+v, want len %d", tc.limit, got, tc.want)
+		}
 	}
 }
 
 func TestStartHealingSkipsFutureNotBefore(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
-
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
+	clk, st := newSeededStore(t)
 
 	out := mustClaim(t, st)
 	testutil.CommitPublishedRetry(t, st, st, testJobID, out.FenceToken, 60, 2)
 
-	clk.add(30 * time.Second)
+	clk.Add(scanTestLease)
 
-	_, err := st.StartHealing(t.Context(), testJobID, 2, 30*time.Second)
+	_, err := st.StartHealing(t.Context(), testJobID, 2, scanTestLease)
 	if !errors.Is(err, dispatch.ErrNotFound) {
 		t.Fatalf("heal future not_before err = %v", err)
 	}
@@ -204,7 +190,7 @@ func TestStartHealingSkipsFutureNotBefore(t *testing.T) {
 func TestMarkPublishedMissingMapsDispatchNotFound(t *testing.T) {
 	t.Parallel()
 
-	st := newStore(t, nil, 30*time.Second)
+	st := newStore(t, nil, scanTestLease)
 	err := st.MarkPublished(t.Context(), "dddddddddddddddddddddddd", 1)
 	if !errors.Is(err, dispatch.ErrNotFound) {
 		t.Fatalf("MarkPublished missing err = %v, want dispatch.ErrNotFound", err)
@@ -214,15 +200,11 @@ func TestMarkPublishedMissingMapsDispatchNotFound(t *testing.T) {
 func TestListExpiredLeasesFakeClock(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
-	const secondID = "cccccccccccccccccccccccc"
-
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
-	mustInsert(t, st, testRecord(secondID, "idem-2", 5))
+	clk, st := newSeededStore(t)
+	mustInsert(t, st, testRecord(secondJobID, secondKey, 5))
 	mustClaim(t, st)
 
-	_, err := st.Claim(t.Context(), deliver.ClaimIn{ID: secondID, WorkerID: testWorker})
+	_, err := st.Claim(t.Context(), deliver.ClaimIn{ID: secondJobID, WorkerID: testWorker})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,49 +217,24 @@ func TestListExpiredLeasesFakeClock(t *testing.T) {
 		t.Fatalf("unexpired ListExpiredLeases = %v err=%v", ids, err)
 	}
 
-	clk.add(31 * time.Second)
+	clk.Add(31 * time.Second)
 
-	ids, err = st.ListExpiredLeases(t.Context(), 8)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(ids) != 2 {
-		t.Fatalf("expired ListExpiredLeases = %v err=%v", ids, err)
-	}
-
-	ids, err = st.ListExpiredLeases(t.Context(), 1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(ids) != 1 {
-		t.Fatalf("clamped ListExpiredLeases = %v err=%v", ids, err)
-	}
-
-	ids, err = st.ListExpiredLeases(t.Context(), 0)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(ids) != 2 {
-		t.Fatalf("default-limit ListExpiredLeases = %v err=%v", ids, err)
-	}
-
-	ids, err = st.ListExpiredLeases(t.Context(), 4096)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(ids) != 2 {
-		t.Fatalf("max-clamp ListExpiredLeases = %v err=%v", ids, err)
+	for _, tc := range [...]struct{ limit, want int }{{8, 2}, {1, 1}, {0, 2}, {4096, 2}} {
+		got, err := st.ListExpiredLeases(t.Context(), tc.limit)
+		if err != nil {
+			t.Fatalf("ListExpiredLeases(%d) unexpected error: %v", tc.limit, err)
+		}
+		if len(got) != tc.want {
+			t.Fatalf("ListExpiredLeases(%d) = %v, want len %d", tc.limit, got, tc.want)
+		}
 	}
 }
 
 func TestListExpiredLeasesSkipsNonRunning(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock(t)
-	st := newStore(t, clk, 30*time.Second)
-
-	mustInsert(t, st, testRecord(testJobID, testKey, 5))
-	mustInsert(t, st, testRecord("cccccccccccccccccccccccc", "idem-2", 5))
+	clk, st := newSeededStore(t)
+	mustInsert(t, st, testRecord(secondJobID, secondKey, 5))
 	out := mustClaim(t, st)
 
 	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
@@ -292,7 +249,7 @@ func TestListExpiredLeasesSkipsNonRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clk.add(31 * time.Second)
+	clk.Add(31 * time.Second)
 
 	ids, err := st.ListExpiredLeases(t.Context(), 8)
 	if err != nil {

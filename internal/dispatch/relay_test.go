@@ -38,11 +38,6 @@ type pubHit struct {
 	n         int
 }
 
-type frozenClock struct {
-	ts time.Time
-	mu sync.Mutex
-}
-
 type bumpPub struct {
 	st *persistmem.Store
 
@@ -101,22 +96,8 @@ func (p *recPub) last() pubHit {
 	return pubHit{queue: row[0], id: row[1], n: len(p.got)}
 }
 
-func newClock() *frozenClock {
-	return new(frozenClock{ts: time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)})
-}
-
-func (c *frozenClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.ts
-}
-
-func (c *frozenClock) add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.ts = c.ts.Add(d)
+func newClock() *testutil.FrozenClock {
+	return testutil.NewFrozenClock(testutil.BaseTime())
 }
 
 func testRecord() enqueue.Record {
@@ -210,7 +191,7 @@ func TestRelayDueRetryPromotesToJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clk.add(2 * time.Second)
+	clk.Add(2 * time.Second)
 
 	pub := new(recPub)
 	rel := newRelay(t, st, pub)
@@ -275,7 +256,7 @@ func TestRelayHealsDuePublished(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clk.add(30 * time.Second)
+	clk.Add(30 * time.Second)
 
 	pub := new(recPub)
 	rel := newRelay(t, st, pub)
@@ -303,7 +284,7 @@ func TestRelayDoesNotHealFutureNotBefore(t *testing.T) {
 
 	testutil.CommitPublishedRetry(t, st, st, testJobID, out.FenceToken, 60, 2)
 
-	clk.add(30 * time.Second)
+	clk.Add(30 * time.Second)
 
 	pub := new(recPub)
 	rel := newRelay(t, st, pub)
@@ -374,7 +355,7 @@ func TestRelayStaleConfirmKeepsNewerPending(t *testing.T) {
 func TestRelayStartStopNoLeak(t *testing.T) {
 	t.Parallel()
 
-	st := persistmem.New(newClock().now, 30*time.Second)
+	st := persistmem.New(newClock().Now, 30*time.Second)
 	rel := newRelay(t, st, new(recPub))
 	stop := rel.Start(t.Context())
 	err := stop(t.Context())
@@ -466,7 +447,7 @@ func TestNewRelayDefaults(t *testing.T) {
 		t.Fatalf("DefaultLeaseScanInterval = %s, want 5s", dispatch.DefaultLeaseScanInterval)
 	}
 
-	rel := dispatch.NewRelay(persistmem.New(newClock().now, time.Second), new(recPub), dispatch.Config{}, nil)
+	rel := dispatch.NewRelay(persistmem.New(newClock().Now, time.Second), new(recPub), dispatch.Config{}, nil)
 	if rel == nil {
 		t.Fatal("NewRelay nil")
 	}
@@ -525,7 +506,7 @@ func TestRelayTickPromotesDueRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clk.add(2 * time.Second)
+	clk.Add(2 * time.Second)
 
 	pub := new(recPub)
 	rel := newRelay(t, st, pub)
@@ -553,7 +534,7 @@ func TestRelayKnownDLQContract(t *testing.T) {
 		AttemptsDone: 1,
 		Cycle:        claimed.Cycle,
 		Attempts: []domain.Attempt{{
-			At:           clk.now(),
+			At:           clk.Now(),
 			Error:        "http 404",
 			Outcome:      domain.OutcomeFailure,
 			FailureClass: domain.ClassTerminalHTTP,
@@ -602,7 +583,7 @@ func TestRelayNoStarvationWithManyNotDueRetries(t *testing.T) {
 	t.Parallel()
 
 	clk := newClock()
-	st := persistmem.New(clk.now, 30*time.Second)
+	st := persistmem.New(clk.Now, 30*time.Second)
 
 	const retryCount = 70
 
@@ -626,7 +607,7 @@ func TestRelayNoStarvationWithManyNotDueRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		clk.add(time.Millisecond)
+		clk.Add(time.Millisecond)
 
 		_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
 			ID:           id,
@@ -642,7 +623,7 @@ func TestRelayNoStarvationWithManyNotDueRetries(t *testing.T) {
 		}
 	}
 
-	clk.add(time.Second)
+	clk.Add(time.Second)
 
 	enqueueID := fmt.Sprintf("%024x", retryCount+1)
 	if err := st.Insert(t.Context(), enqueue.Record{

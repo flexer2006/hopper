@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 const sizeB = 512
@@ -55,7 +55,7 @@ func BenchmarkPayloadJSON512(b *testing.B) {
 func BenchmarkInsertDoc512(b *testing.B) {
 	payload := benchJSONObject(sizeB)
 
-	now := time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+	now := testutil.BaseTime()
 	b.ReportAllocs()
 
 	i := 0
@@ -77,9 +77,12 @@ func BenchmarkInsertDoc512(b *testing.B) {
 }
 
 func benchJSONObject(size int) []byte {
-	const wrap = `{"pad":""}`
+	const (
+		prefix = `{"pad":"`
+		suffix = `"}`
+	)
 
-	inner := max(size-len(wrap), 1)
+	inner := max(size-len(prefix)-len(suffix), 1)
 
-	return []byte(`{"pad":"` + strings.Repeat("a", inner) + `"}`)
+	return []byte(prefix + strings.Repeat("a", inner) + suffix)
 }

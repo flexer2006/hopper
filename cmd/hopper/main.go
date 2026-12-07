@@ -23,14 +23,14 @@ const (
 var errInvalidMode = errors.New("invalid process mode")
 
 func main() {
-	err := run(os.Args[1:])
+	err := preRun(os.Args[1:])
 	if err != nil {
 		_, _ = os.Stderr.WriteString("hopper: " + err.Error() + "\n")
 		os.Exit(exitFailure)
 	}
 }
 
-func run(args []string) error {
+func preRun(args []string) error {
 	if len(args) == 1 {
 		switch args[0] {
 		case "-h", "--help", "help":
@@ -50,13 +50,13 @@ func run(args []string) error {
 	}
 
 	if len(args) == 2 && args[0] == modeHealth {
-		return runHealth(args[1])
+		return run(args[1])
 	}
 
 	return fmt.Errorf("%w: %v", errInvalidMode, args)
 }
 
-func runHealth(target string) error {
+func run(target string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), healthTimeout)
 	defer cancel()
 

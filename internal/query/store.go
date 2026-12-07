@@ -9,19 +9,15 @@ import (
 )
 
 type Job struct {
-	UpdatedAt     time.Time
-	CreatedAt     time.Time
-	Target        string
-	Status        domain.Status
-	Type          domain.JobType
-	ID            string
-	Attempts      []Attempt
-	ReplayHistory []ReplayEvent
-	Payload       jsontext.Value
-	Cycle         int
-	AttemptsDone  int
-	MaxAttempts   int
-	ReplayCount   int
+	UpdatedAt, CreatedAt                          time.Time
+	Target                                        string
+	Status                                        domain.Status
+	Type                                          domain.JobType
+	ID                                            string
+	Attempts                                      []Attempt
+	ReplayHistory                                 []ReplayEvent
+	Payload                                       jsontext.Value
+	Cycle, AttemptsDone, MaxAttempts, ReplayCount int
 }
 
 type Attempt struct {

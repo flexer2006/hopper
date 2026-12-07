@@ -1103,7 +1103,7 @@ func TestProcessNilAuxiliary(t *testing.T) {
 
 	err := wkr.Process(t.Context(), deliv)
 	if !errors.Is(err, worker.ErrAuxiliary) {
-		t.Fatalf("Process() err = %v, want ErrAuxiliary", err)
+		t.Fatalf("Process() err = %v, want errAuxiliary", err)
 	}
 
 	if deliv.acked.Load() {

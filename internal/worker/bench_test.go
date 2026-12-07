@@ -38,7 +38,7 @@ func BenchmarkProcessSuccess(b *testing.B) {
 	clk := newClock()
 	st := persistmem.New(clk.Now, 30*time.Second)
 
-	httpStub := &stubHTTP{code: http.StatusOK}
+	httpStub := new(stubHTTP{code: http.StatusOK})
 	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
 		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
@@ -86,7 +86,9 @@ func TestDelayBucketRouting(t *testing.T) {
 
 	clk := newClock()
 	st := persistmem.New(clk.Now, 30*time.Second)
-	httpStub := &seqHTTP{codes: []int{http.StatusInternalServerError, http.StatusInternalServerError, http.StatusOK}}
+	httpStub := new(
+		seqHTTP{codes: []int{http.StatusInternalServerError, http.StatusInternalServerError, http.StatusOK}},
+	)
 	wkr := worker.New(st, httpStub, nil, &stubAux{}, nil, worker.Config{
 		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
@@ -110,7 +112,7 @@ func TestDelayBucketRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d1 := &memDelivery{body: body}
+	d1 := new(memDelivery{body: body})
 	err = wkr.Process(t.Context(), d1)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -128,7 +130,7 @@ func TestDelayBucketRouting(t *testing.T) {
 	}
 
 	clk.Add(time.Second)
-	d2 := &memDelivery{body: body}
+	d2 := new(memDelivery{body: body})
 	err = wkr.Process(t.Context(), d2)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -146,7 +148,7 @@ func TestDelayBucketRouting(t *testing.T) {
 	}
 
 	clk.Add(2 * time.Second)
-	d3 := &memDelivery{body: body}
+	d3 := new(memDelivery{body: body})
 	err = wkr.Process(t.Context(), d3)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -175,7 +177,7 @@ func TestWorkerRSSBudgetATBENCH02(t *testing.T) { //nolint:paralleltest // proce
 	clk := newClock()
 	st := persistmem.New(clk.Now, 30*time.Second)
 
-	httpStub := &stubHTTP{code: http.StatusOK}
+	httpStub := new(stubHTTP{code: http.StatusOK})
 	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
 		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,

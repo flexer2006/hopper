@@ -46,6 +46,8 @@ type fakeDriverColl struct {
 	findAllCalls       []findAllCall
 }
 
+const testWorker = "w1"
+
 func (f *fakeDriverColl) insertOne(_ context.Context, doc any) error {
 	if f.insertErr != nil {
 		return f.insertErr
@@ -170,8 +172,6 @@ func newStoreWithDriver(drv *fakeDriverColl) *Store {
 		lease:    defaultLease,
 	})
 }
-
-const testWorker = "w1"
 
 func sampleRecord(payload []byte) enqueue.Record {
 	return enqueue.Record{

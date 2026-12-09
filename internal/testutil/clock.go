@@ -5,13 +5,13 @@ import (
 	"time"
 )
 
-func BaseTime() time.Time {
-	return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
-}
-
 type FrozenClock struct {
 	ts time.Time
 	mu sync.Mutex
+}
+
+func BaseTime() time.Time {
+	return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 }
 
 func NewFrozenClock(ts time.Time) *FrozenClock {

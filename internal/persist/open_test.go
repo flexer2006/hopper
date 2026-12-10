@@ -12,6 +12,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
+
+	"github.com/flexer2006/hopper/internal/testutil"
 )
 
 type fakeClient struct {
@@ -20,14 +22,12 @@ type fakeClient struct {
 }
 
 type fakeReadyClient struct {
-	helloErr   error
-	indexErr   error
-	drv        driverColl
-	helloDoc   bson.M
-	gotDB      string
-	gotColl    string
-	fakeClient //nolint:embeddedstructfieldcheck // fieldalignment requires optimal order
-	gotModels  []mongo.IndexModel
+	helloErr, indexErr error
+	drv                driverColl
+	helloDoc           bson.M
+	gotDB, gotColl     string
+	fakeClient         //nolint:embeddedstructfieldcheck // fieldalignment requires optimal order
+	gotModels          []mongo.IndexModel
 }
 
 const replicaURI = "mongodb://localhost:27017/?replicaSet=rs0"
@@ -85,7 +85,7 @@ func TestStoreOpenNilReceiver(t *testing.T) {
 func TestStoreOpenRejectsAlreadyOpenWithoutDialing(t *testing.T) {
 	t.Parallel()
 
-	client := &fakeClient{}
+	client := new(fakeClient{})
 
 	store := new(Store)
 	store.client = client
@@ -107,13 +107,13 @@ func TestStoreOpenRejectsAlreadyOpenWithoutDialing(t *testing.T) {
 func TestStoreAdoptCopiesEveryField(t *testing.T) {
 	t.Parallel()
 
-	client := &fakeClient{}
+	client := new(fakeClient{})
 
-	now := func() time.Time { return time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC) }
+	now := testutil.BaseTime
 	fence := func() (string, error) { return "fence", nil }
 
 	opened := new(Store)
-	opened.coll = &mongoColl{coll: &fakeDriverColl{}}
+	opened.coll = new(mongoColl{coll: new(fakeDriverColl{})})
 	opened.now = now
 	opened.newFence = fence
 	opened.client = client
@@ -142,10 +142,10 @@ func TestStoreAdoptCopiesEveryField(t *testing.T) {
 func TestStoreCloseReleasesClientAndPingReportsNotOpen(t *testing.T) {
 	t.Parallel()
 
-	client := &fakeClient{}
+	client := new(fakeClient{})
 
 	store := new(Store)
-	store.coll = &mongoColl{coll: &fakeDriverColl{}}
+	store.coll = new(mongoColl{coll: new(fakeDriverColl{})})
 	store.client = client
 
 	err := store.Ping(t.Context())
@@ -191,7 +191,7 @@ func TestStoreCloseKeepsClientOnDisconnectError(t *testing.T) {
 
 	want := errors.New("disconnect")
 
-	client := &fakeClient{disconnectErr: want}
+	client := new(fakeClient{disconnectErr: want})
 
 	store := new(Store)
 	store.client = client
@@ -212,7 +212,7 @@ func TestStorePingPropagatesDriverError(t *testing.T) {
 	want := errors.New("ping")
 
 	store := new(Store)
-	store.client = &fakeClient{pingErr: want}
+	store.client = new(fakeClient{pingErr: want})
 
 	err := store.Ping(t.Context())
 	if !errors.Is(err, want) {
@@ -241,7 +241,7 @@ func TestBindOpenCloseStartWrapsOpen(t *testing.T) {
 func TestBindOpenCloseStopDisconnects(t *testing.T) {
 	t.Parallel()
 
-	client := &fakeClient{}
+	client := new(fakeClient{})
 
 	store := new(Store)
 	store.client = client
@@ -264,10 +264,10 @@ func TestOpenWithReadySeam(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		t.Parallel()
 
-		fc := &fakeReadyClient{
+		fc := new(fakeReadyClient{
 			helloDoc: bson.M{"setName": "rs0"},
-			drv:      &fakeDriverColl{},
-		}
+			drv:      new(fakeDriverColl{}),
+		})
 
 		store, err := openWith(
 			t.Context(),
@@ -296,11 +296,11 @@ func TestOpenWithReadySeam(t *testing.T) {
 		_, err := openWith(t.Context(), Options{
 			URI: "mongodb://alice:" + secret + "@db.example:27017/hopper?replicaSet=rs0",
 		}, func(_ *options.ClientOptions) (readyClient, error) {
-			return nil, &url.Error{
+			return nil, new(url.Error{
 				Op:  "parse",
 				URL: "mongodb://alice:" + secret + "@db.example:27017/hopper?replicaSet=rs0",
 				Err: errors.New("bad port"),
-			}
+			})
 		})
 		if err == nil {
 			t.Fatal("expected error, got nil")
@@ -317,13 +317,13 @@ func TestOpenWithReadySeam(t *testing.T) {
 	t.Run("ready errors disconnect and redact", func(t *testing.T) {
 		t.Parallel()
 
-		pingFail := &fakeReadyClient{}
+		pingFail := new(fakeReadyClient{})
 		pingFail.pingErr = errors.New("mongodb://u:p1@h/db")
 
-		idxFail := &fakeReadyClient{
+		idxFail := new(fakeReadyClient{
 			helloDoc: bson.M{"setName": "rs0"},
 			indexErr: errors.New("idx"),
-		}
+		})
 		idxFail.disconnectErr = errors.New("disc")
 
 		cases := [...]struct {
@@ -337,12 +337,12 @@ func TestOpenWithReadySeam(t *testing.T) {
 			},
 			{
 				name:   "hello",
-				client: &fakeReadyClient{helloErr: errors.New("hello failed")},
+				client: new(fakeReadyClient{helloErr: errors.New("hello failed")}),
 				want:   nil,
 			},
 			{
 				name:   "standalone",
-				client: &fakeReadyClient{helloDoc: bson.M{}},
+				client: new(fakeReadyClient{helloDoc: bson.M{}}),
 				want:   ErrStandalone,
 			},
 			{

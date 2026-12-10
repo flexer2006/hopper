@@ -49,11 +49,11 @@ jobs:
       - name: lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.15.0
+          version: v2.16.0
           args: --timeout=5m
 
       - name: arch-lint
-        run: go run github.com/fe3dback/go-arch-lint@v1.19.2 check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
 
       - name: deadcode
         run: |
@@ -148,7 +148,7 @@ jobs:
     timeout-minutes: 20
     services:
       rabbitmq:
-        image: rabbitmq:4.0.7-management-alpine@sha256:011e8d48c9d4e9e0bc94d709e2b1b68fccf51de6680bcda302566dff0465764f
+        image: rabbitmq:4.0.9-management-alpine@sha256:f1991b7d1d191a1f98bcf1574917b7fd43758189383049fef398e79f0592a88c
         env:
           RABBITMQ_DEFAULT_USER: hopper
           RABBITMQ_DEFAULT_PASS: ci_hopper_amqp_pass
@@ -177,7 +177,7 @@ jobs:
           set -Eeuo pipefail
 
           docker run -d --name hopper-ci-mongo -p 27017:27017 \
-            mongo:7.0.43@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca \
+            mongo:7.0.50@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f \
             mongod --replSet rs0 --bind_ip_all
 
           for i in $(seq 1 60); do
@@ -216,7 +216,7 @@ jobs:
               docker logs hopper-ci-mongo 2>/dev/null || true
               echo "::endgroup::"
               echo "::group::RabbitMQ log"
-              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.0.7-management-alpine')" 2>/dev/null || true
+              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.0.9-management-alpine')" 2>/dev/null || true
               echo "::endgroup::"
             fi
             kill "${API_PID:-}" "${WORKER_PID:-}" 2>/dev/null || true

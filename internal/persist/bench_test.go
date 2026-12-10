@@ -11,33 +11,51 @@ import (
 	"time"
 
 	"github.com/flexer2006/hopper/internal/deliver"
-	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
+	"github.com/flexer2006/hopper/internal/testutil"
 	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
-func BenchmarkInsert(b *testing.B) {
-	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
-	}, time.Second)
+const (
+	workerID   = "w1"
+	linkTarget = "https://example.invalid/webhook"
+)
 
-	payload := []byte(`{"pad":"` + repeatA(503) + `"}`)
+var (
+	payload = []byte(`{"pad":"` + strings.Repeat("a", 503) + `"}`)
+	timing  = 30 * time.Second
+)
+
+func benchmarkRecordTemplate() enqueue.Record {
+	record := testRecord("", "", 1)
+	record.Payload = payload
+	record.Target = linkTarget
+
+	return record
+}
+
+func setBenchmarkRecordIdentity(record *enqueue.Record, i int) {
+	record.ID = fmt.Sprintf("%024x", i)
+	record.ProducerKey = fmt.Sprintf("k-%d", i)
+	record.RequestHash = fmt.Sprintf("%064x", i)
+}
+
+func BenchmarkInsert(b *testing.B) {
+	st := persistmem.New(testutil.BaseTime, timing)
 
 	ctx := b.Context()
 	b.ReportAllocs()
 
+	recordTemplate := benchmarkRecordTemplate()
+
 	i := 0
 	for b.Loop() {
 		i++
-		err := st.Insert(ctx, enqueue.Record{
-			Payload:     payload,
-			ID:          fmt.Sprintf("%024x", i),
-			Target:      "https://example.invalid/webhook",
-			ProducerKey: fmt.Sprintf("k-%d", i),
-			RequestHash: fmt.Sprintf("%064x", i),
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 1,
-		})
+
+		record := recordTemplate
+		setBenchmarkRecordIdentity(&record, i)
+
+		err := st.Insert(ctx, record)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -45,30 +63,29 @@ func BenchmarkInsert(b *testing.B) {
 }
 
 func BenchmarkInsertThenClaim(b *testing.B) {
-	st := persistmem.New(time.Now, 30*time.Second)
-
-	payload := []byte(`{"pad":"` + repeatA(503) + `"}`)
+	st := persistmem.New(testutil.BaseTime, timing)
 
 	ctx := b.Context()
 	b.ReportAllocs()
 
+	recordTemplate := benchmarkRecordTemplate()
+
 	i := 0
 	for b.Loop() {
 		i++
-		id := fmt.Sprintf("%024x", i)
-		err := st.Insert(ctx, enqueue.Record{
-			Payload:     payload,
-			ID:          id,
-			Target:      "https://example.invalid/webhook",
-			ProducerKey: fmt.Sprintf("k-%d", i),
-			RequestHash: fmt.Sprintf("%064x", i),
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 1,
-		})
+
+		record := recordTemplate
+		setBenchmarkRecordIdentity(&record, i)
+
+		err := st.Insert(ctx, record)
 		if err != nil {
 			b.Fatal(err)
 		}
-		_, err = st.Claim(ctx, deliver.ClaimIn{ID: id, WorkerID: "w1"})
+
+		_, err = st.Claim(ctx, deliver.ClaimIn{
+			ID:       record.ID,
+			WorkerID: workerID,
+		})
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -87,28 +104,27 @@ func TestDumpPersistProfiles(t *testing.T) {
 		t.Fatal("HOPPER_PPROF_DIR required")
 	}
 
-	st := persistmem.New(time.Now, 30*time.Second)
-
-	payload := []byte(`{"pad":"` + repeatA(503) + `"}`)
+	st := persistmem.New(testutil.BaseTime, timing)
 
 	ctx := t.Context()
 
 	const n = 256
+
+	recordTemplate := benchmarkRecordTemplate()
+
 	for i := range n {
-		id := fmt.Sprintf("%024x", i+1)
-		err := st.Insert(ctx, enqueue.Record{
-			Payload:     payload,
-			ID:          id,
-			Target:      "https://example.invalid/webhook",
-			ProducerKey: fmt.Sprintf("k-%d", i+1),
-			RequestHash: fmt.Sprintf("%064x", i+1),
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 1,
-		})
+		record := recordTemplate
+		setBenchmarkRecordIdentity(&record, i+1)
+
+		err := st.Insert(ctx, record)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = st.Claim(ctx, deliver.ClaimIn{ID: id, WorkerID: "w1"})
+
+		_, err = st.Claim(ctx, deliver.ClaimIn{
+			ID:       record.ID,
+			WorkerID: workerID,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -151,14 +167,4 @@ func writeLookup(t *testing.T, dir, name, kind string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-}
-
-func repeatA(n int) string {
-	buf := make([]byte, n)
-
-	for i := range buf {
-		buf[i] = 'a'
-	}
-
-	return string(buf)
 }

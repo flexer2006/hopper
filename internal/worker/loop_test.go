@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/goleak"
 	"go.uber.org/zap"
@@ -26,29 +29,33 @@ import (
 	"github.com/flexer2006/hopper/internal/enqueue"
 	"github.com/flexer2006/hopper/internal/persist"
 	"github.com/flexer2006/hopper/internal/query"
+	"github.com/flexer2006/hopper/internal/testutil"
 	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
-type frozenClock struct {
-	ts time.Time
-	mu sync.Mutex
-}
-
 type memDelivery struct {
-	ackErr  error
-	nackErr error
-	onAck   func()
-	body    []byte
-	acked   atomic.Bool
-	nacked  atomic.Bool
-	requeue atomic.Bool
+	ackErr, nackErr error
+	onAck           func()
+	body            []byte
+	acked, nacked   atomic.Bool
+	requeue         atomic.Bool
 }
 
 type stubHTTP struct {
 	err  error
 	code int
 	n    atomic.Int32
+}
+
+type seqHTTP struct {
+	codes []int
+	n     atomic.Int32
+}
+
+type recordKeyHTTP struct {
+	keys []string
+	mu   sync.Mutex
 }
 
 type stubAux struct {
@@ -65,6 +72,10 @@ type recOutbox struct {
 
 type capJobs struct{}
 
+type skipJobs struct{ err error }
+
+type failCommit struct{ *persistmem.Store }
+
 type chanSource struct{ ch chan worker.Delivery }
 
 type seqSource struct {
@@ -74,24 +85,26 @@ type seqSource struct {
 	mu    sync.Mutex
 }
 
-type failCommit struct{ *persistmem.Store }
-
-type skipJobs struct{ err error }
-
-type recordKeyHTTP struct {
-	keys []string
-	mu   sync.Mutex
+type ackExpect struct {
+	status     domain.Status
+	intentKind string
+	queue      string
+	attempts   int
 }
 
 const (
-	testJobID  = "aaaaaaaaaaaaaaaaaaaaaaaa"
-	testHash   = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	testTarget = "https://example.com/hook"
-	testKey    = "idem-1"
+	testJobID        = "aaaaaaaaaaaaaaaaaaaaaaaa"
+	testHash         = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testTarget       = "https://example.com/hook"
+	testKey          = "idem-1"
+	testLeaseTimeout = 30 * time.Second
+	maxErrorRunes    = 1024
 )
 
 var (
 	_ deliver.HTTP            = (*stubHTTP)(nil)
+	_ deliver.HTTP            = (*seqHTTP)(nil)
+	_ deliver.HTTP            = (*recordKeyHTTP)(nil)
 	_ worker.AuxiliaryDLQ     = (*stubAux)(nil)
 	_ deliver.OutboxPublisher = (*recOutbox)(nil)
 	_ worker.Delivery         = (*memDelivery)(nil)
@@ -99,24 +112,11 @@ var (
 	_ worker.Source           = (*seqSource)(nil)
 	_ deliver.Jobs            = capJobs{}
 	_ deliver.Jobs            = skipJobs{}
+	_ deliver.Jobs            = (*failCommit)(nil)
 	_ dispatch.Jobs           = (*persistmem.Store)(nil)
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
-
-func (c *frozenClock) now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return c.ts
-}
-
-func (c *frozenClock) add(d time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.ts = c.ts.Add(d)
-}
 
 func (d *memDelivery) Body() []byte { return d.body }
 
@@ -154,12 +154,33 @@ func (h *stubHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPR
 	return deliver.HTTPResult{StatusCode: h.code}, nil
 }
 
-func (a *stubAux) PublishGhostDLQ(_ context.Context, jobID string) error {
+func (s *seqHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPResult, error) {
+	i := min(int(s.n.Add(1)-1), len(s.codes)-1)
+
+	return deliver.HTTPResult{StatusCode: s.codes[i]}, nil
+}
+
+func (r *recordKeyHTTP) Post(_ context.Context, req deliver.HTTPRequest) (deliver.HTTPResult, error) {
+	r.mu.Lock()
+	r.keys = append(r.keys, domain.OutboundIdempotencyKey(req.JobID, req.Cycle, req.Attempt))
+	r.mu.Unlock()
+
+	return deliver.HTTPResult{StatusCode: http.StatusOK}, nil
+}
+
+func (r *recordKeyHTTP) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return slices.Clone(r.keys)
+}
+
+func (a *stubAux) Record(marshal func() ([]byte, error)) error {
 	if a.err != nil {
 		return a.err
 	}
 
-	body, err := broker.MarshalGhostDLQ(jobID)
+	body, err := marshal()
 	if err != nil {
 		return err
 	}
@@ -171,21 +192,19 @@ func (a *stubAux) PublishGhostDLQ(_ context.Context, jobID string) error {
 	return nil
 }
 
+func (a *stubAux) PublishGhostDLQ(_ context.Context, jobID string) error {
+	return a.Record(func() ([]byte, error) { return broker.MarshalGhostDLQ(jobID) })
+}
+
 func (a *stubAux) PublishMalformedDLQ(_ context.Context, raw []byte) error {
-	if a.err != nil {
-		return a.err
-	}
+	return a.Record(func() ([]byte, error) { return broker.MarshalMalformedDLQ(raw) })
+}
 
-	body, err := broker.MarshalMalformedDLQ(raw)
-	if err != nil {
-		return err
-	}
-
+func (a *stubAux) snapshot() [][]byte {
 	a.mu.Lock()
-	a.bodies = append(a.bodies, body)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
 
-	return nil
+	return slices.Clone(a.bodies)
 }
 
 func (r *recOutbox) Publish(_ context.Context, in dispatch.Intent) error {
@@ -201,21 +220,18 @@ func (r *recOutbox) snapshot() []dispatch.Intent {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	out := make([]dispatch.Intent, len(r.intents))
-	copy(out, r.intents)
-
-	return out
+	return slices.Clone(r.intents)
 }
 
 func (capJobs) Claim(_ context.Context, _ deliver.ClaimIn) (deliver.ClaimOut, error) {
 	return deliver.ClaimOut{
-		CapIntent: &dispatch.Intent{
+		CapIntent: new(dispatch.Intent{
 			ID:         testJobID,
 			Queue:      domain.QueueDLQ,
 			Kind:       dispatch.IntentDLQ,
 			Reason:     "attempts_exhausted",
 			Generation: 2,
-		},
+		}),
 	}, domain.ErrDeliveryCap
 }
 
@@ -223,11 +239,22 @@ func (capJobs) CommitOutcome(_ context.Context, _ deliver.OutcomeIn) (dispatch.I
 	return dispatch.Intent{}, errors.New("must not commit")
 }
 
+func (s skipJobs) Claim(_ context.Context, _ deliver.ClaimIn) (deliver.ClaimOut, error) {
+	return deliver.ClaimOut{}, s.err
+}
+
+func (skipJobs) CommitOutcome(_ context.Context, _ deliver.OutcomeIn) (dispatch.Intent, error) {
+	return dispatch.Intent{}, errors.New("must not commit")
+}
+
+func (f *failCommit) CommitOutcome(_ context.Context, _ deliver.OutcomeIn) (dispatch.Intent, error) {
+	return dispatch.Intent{}, errors.New("mongo down")
+}
+
 func (s *chanSource) Next(ctx context.Context) (worker.Delivery, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-
 	case d := <-s.ch:
 		return d, nil
 	}
@@ -255,20 +282,16 @@ func (s *seqSource) Next(ctx context.Context) (worker.Delivery, error) {
 	return nil, ctx.Err()
 }
 
-func (f *failCommit) CommitOutcome(_ context.Context, _ deliver.OutcomeIn) (dispatch.Intent, error) {
-	return dispatch.Intent{}, errors.New("mongo down")
+func newClock() *testutil.FrozenClock {
+	return testutil.NewFrozenClock(testutil.BaseTime())
 }
 
-func newClock() *frozenClock {
-	return new(frozenClock{ts: time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)})
+func newStore(clk *testutil.FrozenClock) *persistmem.Store {
+	return persistmem.New(clk.Now, testLeaseTimeout)
 }
 
-func newStore(clk *frozenClock) *persistmem.Store { return persistmem.New(clk.now, 30*time.Second) }
-
-func mustInsert(t *testing.T, st *persistmem.Store, maxAttempts int) {
-	t.Helper()
-
-	err := st.Insert(t.Context(), enqueue.Record{
+func defaultRecord(maxAttempts int) enqueue.Record {
+	return enqueue.Record{
 		Payload:     []byte(`{"n":1}`),
 		ID:          testJobID,
 		Target:      testTarget,
@@ -276,115 +299,300 @@ func mustInsert(t *testing.T, st *persistmem.Store, maxAttempts int) {
 		RequestHash: testHash,
 		Type:        domain.TypeHTTPPost,
 		MaxAttempts: maxAttempts,
-	})
-	if err != nil {
-		t.Fatalf("Insert() err = %v", err)
 	}
 }
 
-func jobBody(t *testing.T) []byte {
-	t.Helper()
+func mustInsertRecord(tb testing.TB, st *persistmem.Store, rec enqueue.Record) {
+	tb.Helper()
 
-	body, err := broker.MarshalEnqueue(testJobID)
+	if err := st.Insert(tb.Context(), rec); err != nil {
+		tb.Fatalf("Insert(%q): %v", rec.ID, err)
+	}
+}
+
+func mustInsert(tb testing.TB, st *persistmem.Store, maxAttempts int) {
+	tb.Helper()
+
+	mustInsertRecord(tb, st, defaultRecord(maxAttempts))
+}
+
+func marshalJobBody(tb testing.TB, id string) []byte {
+	tb.Helper()
+
+	body, err := broker.MarshalEnqueue(id)
 	if err != nil {
-		t.Fatalf("MarshalEnqueue() err = %v", err)
+		tb.Fatalf("MarshalEnqueue(%q): %v", id, err)
 	}
 
 	return body
 }
 
+func jobBody(tb testing.TB) []byte {
+	tb.Helper()
+
+	return marshalJobBody(tb, testJobID)
+}
+
 func newWorker(
-	t *testing.T,
+	tb testing.TB,
 	jobs deliver.Jobs,
 	client deliver.HTTP,
 	aux worker.AuxiliaryDLQ,
 	pub deliver.OutboxPublisher,
-	clk *frozenClock,
+	clk *testutil.FrozenClock,
 	id string,
 ) *worker.Worker {
-	t.Helper()
+	tb.Helper()
 
 	return worker.New(jobs, client, pub, aux, nil, worker.Config{
-		Now:          clk.now,
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     id,
 	})
 }
 
-func getJob(t *testing.T, st *persistmem.Store) query.Job {
-	t.Helper()
+func getJob(tb testing.TB, st *persistmem.Store) query.Job {
+	tb.Helper()
 
-	got, err := st.Get(t.Context(), testJobID)
+	got, err := st.Get(tb.Context(), testJobID)
 	if err != nil {
-		t.Fatalf("Get() err = %v", err)
+		tb.Fatalf("Get(%q): %v", testJobID, err)
 	}
 
 	return got
 }
 
+func mustRecoverLease(tb testing.TB, st *persistmem.Store, id string) {
+	tb.Helper()
+
+	ok, err := st.RecoverExpiredLease(tb.Context(), id)
+	if err != nil {
+		tb.Fatalf("RecoverExpiredLease(%q): %v", id, err)
+	}
+	if !ok {
+		tb.Fatalf("RecoverExpiredLease(%q) = false, want true", id)
+	}
+}
+
+func retryAckExpect(queue string, attempts int) ackExpect {
+	return ackExpect{
+		status:     domain.StatusQueued,
+		intentKind: dispatch.IntentRetry,
+		queue:      queue,
+		attempts:   attempts,
+	}
+}
+
+func deadAckExpect(attempts int) ackExpect {
+	return ackExpect{
+		status:     domain.StatusDead,
+		intentKind: dispatch.IntentDLQ,
+		queue:      domain.QueueDLQ,
+		attempts:   attempts,
+	}
+}
+
+func intEqual[T ~int | ~int32 | ~int64 | ~uint | ~uint32 | ~uint64](got T, want int) bool {
+	return int64(got) == int64(want)
+}
+
+func assertMalformedDLQ(t *testing.T, dlqBody, origBody []byte) {
+	t.Helper()
+
+	parsed, err := broker.ParseDLQ(dlqBody)
+	if err != nil {
+		t.Fatalf("ParseDLQ(): %v", err)
+	}
+
+	sum := sha256.Sum256(origBody)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	if parsed.Reason != "malformed_message" || parsed.JobID != "" ||
+		parsed.BodySHA256 != wantSHA || parsed.BodySize == nil || !intEqual(*parsed.BodySize, len(origBody)) {
+		t.Fatalf("malformed dlq = %+v, want reason=malformed_message job_id=\"\" sha256=%s size=%d",
+			parsed, wantSHA, len(origBody))
+	}
+}
+
+func assertPersistedAtAck(t *testing.T, st *persistmem.Store, want ackExpect) func() {
+	t.Helper()
+
+	return func() {
+		snap := getJob(t, st)
+		if snap.Status != want.status || snap.AttemptsDone != want.attempts {
+			t.Errorf("inside Ack() status=%s attempts=%d, want %s/%d (INV-01)",
+				snap.Status, snap.AttemptsDone, want.status, want.attempts)
+		}
+
+		pending, err := st.ListPending(t.Context(), 8)
+		if err != nil {
+			t.Errorf("inside Ack() ListPending(): %v (INV-01)", err)
+
+			return
+		}
+
+		if want.intentKind == "" {
+			if len(pending) != 0 {
+				t.Errorf("inside Ack() pending=%+v, want empty (INV-01)", pending)
+			}
+
+			return
+		}
+
+		if len(pending) != 1 || pending[0].Kind != want.intentKind || pending[0].Queue != want.queue {
+			t.Errorf("inside Ack() pending=%+v, want kind=%s queue=%s (INV-01)",
+				pending, want.intentKind, want.queue)
+		}
+	}
+}
+
+func runSingleProcess(
+	t *testing.T,
+	maxAttempts int,
+	client deliver.HTTP,
+	pub deliver.OutboxPublisher,
+	want ackExpect,
+) *persistmem.Store {
+	t.Helper()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, maxAttempts)
+
+	deliv := new(memDelivery{
+		body:  jobBody(t),
+		onAck: assertPersistedAtAck(t, st, want),
+	})
+
+	wkr := newWorker(t, st, client, nil, pub, clk, "w1")
+	if err := wkr.Process(t.Context(), deliv); err != nil {
+		t.Fatalf("Process(): %v", err)
+	}
+	if !deliv.acked.Load() {
+		t.Fatal("expected delivery ack")
+	}
+
+	return st
+}
+
+func processToAuxDLQ(t *testing.T, raw []byte) []byte {
+	t.Helper()
+
+	clk := newClock()
+	aux := new(stubAux{})
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	wkr := newWorker(t, newStore(clk), httpStub, aux, new(recOutbox{}), clk, "w1")
+
+	deliv := new(memDelivery{body: raw})
+	if err := wkr.Process(t.Context(), deliv); err != nil {
+		t.Fatalf("Process(): %v", err)
+	}
+
+	bodies := aux.snapshot()
+	if !deliv.acked.Load() || httpStub.n.Load() != 0 || len(bodies) != 1 {
+		t.Fatalf("body=%q acked=%v posts=%d dlq=%d, want true/0/1",
+			raw, deliv.acked.Load(), httpStub.n.Load(), len(bodies))
+	}
+
+	return bodies[0]
+}
+
+func assertAuxFailureLeavesUnacked(t *testing.T, body []byte) {
+	t.Helper()
+
+	clk := newClock()
+	aux := new(stubAux{err: errors.New("nack")})
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	wkr := newWorker(t, newStore(clk), httpStub, aux, new(recOutbox{}), clk, "w1")
+	deliv := new(memDelivery{body: body})
+
+	if err := wkr.Process(t.Context(), deliv); err == nil {
+		t.Fatal("Process() err = nil, want aux error")
+	}
+	if deliv.acked.Load() || httpStub.n.Load() != 0 {
+		t.Fatalf("acked=%v posts=%d, want false/0", deliv.acked.Load(), httpStub.n.Load())
+	}
+}
+
 func assertCommitFailNoAck(
 	t *testing.T,
 	st *persistmem.Store,
-	clk *frozenClock,
-	httpStub *stubHTTP,
+	clk *testutil.FrozenClock,
+	client deliver.HTTP,
 	deliv *memDelivery,
 ) {
 	t.Helper()
 
-	wkr := worker.New(&failCommit{Store: st}, httpStub, &recOutbox{}, nil, nil, worker.Config{
-		Now:          clk.now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "w1",
-	})
+	wkr := newWorker(t, new(failCommit{Store: st}), client, nil, new(recOutbox{}), clk, "w1")
 
-	err := wkr.Process(t.Context(), deliv)
-	if err == nil {
-		t.Fatal("expected error, got nil")
+	if err := wkr.Process(t.Context(), deliv); err == nil {
+		t.Fatal("Process() err = nil, want commit failure")
 	}
 	if deliv.acked.Load() {
-		t.Fatalf("err=%v acked=%v", err, deliv.acked.Load())
+		t.Fatal("delivery acked despite commit failure")
+	}
+}
+
+func runCommitFailThenRecover(t *testing.T, client deliver.HTTP, beforeRecover func()) {
+	t.Helper()
+
+	clk := newClock()
+	st := persistmem.New(clk.Now, time.Millisecond)
+	mustInsert(t, st, 5)
+
+	assertCommitFailNoAck(t, st, clk, client, new(memDelivery{body: jobBody(t)}))
+	if beforeRecover != nil {
+		beforeRecover()
+	}
+
+	clk.Add(2 * time.Millisecond)
+	mustRecoverLease(t, st, testJobID)
+
+	second := new(memDelivery{body: jobBody(t)})
+	w2 := newWorker(t, st, client, nil, new(recOutbox{}), clk, "w2")
+	if err := w2.Process(t.Context(), second); err != nil {
+		t.Fatalf("recovery Process(): %v", err)
+	}
+	if !second.acked.Load() {
+		t.Fatal("recovery delivery not acked")
+	}
+}
+
+func runUntilIdle(t *testing.T, wkr *worker.Worker, src worker.Source) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- wkr.Run(ctx, src)
+	}()
+
+	synctest.Wait()
+	cancel()
+	synctest.Wait()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Run(): %v", err)
 	}
 }
 
 func TestProcessSuccessAcksAfterMongo(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	pub := new(recOutbox{})
+	st := runSingleProcess(t, 5, httpStub, pub, ackExpect{
+		status:   domain.StatusSucceeded,
+		attempts: 1,
+	})
 
-	mustInsert(t, st, 5)
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	pub := &recOutbox{}
-	var statusAtAck domain.Status
-	var attemptsAtAck int
-	deliv := &memDelivery{
-		body: jobBody(t),
-		onAck: func() {
-			snap := getJob(t, st)
-			statusAtAck = snap.Status
-			attemptsAtAck = snap.AttemptsDone
-		},
+	if httpStub.n.Load() != 1 || len(pub.snapshot()) != 0 {
+		t.Fatalf("posts=%d intents=%d, want 1/0", httpStub.n.Load(), len(pub.snapshot()))
 	}
-
-	wkr := newWorker(t, st, httpStub, nil, pub, clk, "w1")
-
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("Process() err = %v", err)
-	}
-
-	if httpStub.n.Load() != 1 || !deliv.acked.Load() || len(pub.snapshot()) != 0 {
-		t.Fatalf("posts=%d acked=%v intents=%d", httpStub.n.Load(), deliv.acked.Load(), len(pub.snapshot()))
-	}
-
-	if statusAtAck != domain.StatusSucceeded || attemptsAtAck != 1 {
-		t.Fatalf("inside Ack() status=%s attempts=%d, want succeeded/1 (INV-01)", statusAtAck, attemptsAtAck)
-	}
-
-	got := getJob(t, st)
-	if got.Status != domain.StatusSucceeded || got.AttemptsDone != 1 {
-		t.Fatalf("job = %+v", got)
+	if got := getJob(t, st); got.Status != domain.StatusSucceeded || got.AttemptsDone != 1 {
+		t.Fatalf("job = %+v, want succeeded/1", got)
 	}
 }
 
@@ -396,86 +604,39 @@ func TestProcessLogsOmitPayloadATSEC09(t *testing.T) {
 	clk := newClock()
 	st := newStore(clk)
 
-	err := st.Insert(t.Context(), enqueue.Record{
-		Payload:     []byte(`{"secret":"` + canary + `"}`),
-		ID:          testJobID,
-		Target:      testTarget,
-		ProducerKey: testKey,
-		RequestHash: testHash,
-		Type:        domain.TypeHTTPPost,
-		MaxAttempts: 5,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	rec := defaultRecord(5)
+	rec.Payload = []byte(`{"secret":"` + canary + `"}`)
+	mustInsertRecord(t, st, rec)
 
 	core, logs := observer.New(zapcore.InfoLevel)
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := worker.New(st, httpStub, &recOutbox{}, nil, zap.New(core), worker.Config{
-		Now:          clk.now,
+	wkr := worker.New(st, new(stubHTTP{code: http.StatusOK}), new(recOutbox{}), nil, zap.New(core), worker.Config{
+		Now:          clk.Now,
 		ParseEnqueue: broker.ParseEnqueue,
 		WorkerID:     "w1",
 	})
 
-	deliv := &memDelivery{body: jobBody(t)}
-	err = wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("Process() err = %v", err)
+	if err := wkr.Process(t.Context(), new(memDelivery{body: jobBody(t)})); err != nil {
+		t.Fatalf("Process(): %v", err)
 	}
 
-	got := logs.FilterMessage("delivery")
-	if got.Len() < 1 {
+	deliveryLogs := logs.FilterMessage("delivery")
+	if deliveryLogs.Len() < 1 {
 		t.Fatal("expected delivery log")
 	}
 
-	entry := got.All()[0]
-	fields := entry.ContextMap()
+	fields := deliveryLogs.All()[0].ContextMap()
 	for _, key := range [...]string{"job_id", "cycle", "attempt", "outcome"} {
 		if _, ok := fields[key]; !ok {
-			t.Fatalf("missing field %s in %v", key, fields)
+			t.Fatalf("missing field %q in %v", key, fields)
 		}
 	}
 
-	blob := fmt.Sprintf("%s %v", entry.Message, fields)
-	for _, leak := range [...]string{canary, testTarget, "Authorization", "Bearer"} {
-		if strings.Contains(blob, leak) {
-			t.Fatalf("delivery log leaked %q: %s", leak, blob)
-		}
-	}
-}
-
-func assertPersistedAtAck(
-	t *testing.T,
-	st *persistmem.Store,
-	wantStatus domain.Status,
-	wantIntentKind, wantQueue string,
-) func() {
-	t.Helper()
-
-	return func() {
-		snap := getJob(t, st)
-		if snap.Status != wantStatus {
-			t.Errorf("inside Ack() status=%s, want %s (INV-01)", snap.Status, wantStatus)
-		}
-
-		pending, err := st.ListPending(t.Context(), 8)
-		if err != nil {
-			t.Errorf("inside Ack() ListPending err=%v (INV-01)", err)
-
-			return
-		}
-
-		if wantIntentKind == "" {
-			if len(pending) != 0 {
-				t.Errorf("inside Ack() pending=%+v, want empty (INV-01)", pending)
+	for _, entry := range logs.All() {
+		blob := fmt.Sprintf("%s %v", entry.Message, entry.ContextMap())
+		for _, leak := range [...]string{canary, testTarget, "Authorization", "Bearer"} {
+			if strings.Contains(blob, leak) {
+				t.Fatalf("log entry leaked %q: %s", leak, blob)
 			}
-
-			return
-		}
-
-		if len(pending) != 1 || pending[0].Kind != wantIntentKind || pending[0].Queue != wantQueue {
-			t.Errorf("inside Ack() pending=%+v, want kind=%s queue=%s (INV-01)", pending, wantIntentKind, wantQueue)
 		}
 	}
 }
@@ -483,45 +644,29 @@ func assertPersistedAtAck(
 func TestProcessRetryableDelayNotSleep(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	httpStub := &stubHTTP{code: http.StatusServiceUnavailable}
-	pub := &recOutbox{}
-	deliv := &memDelivery{
-		body:  jobBody(t),
-		onAck: assertPersistedAtAck(t, st, domain.StatusQueued, dispatch.IntentRetry, "jobs.delay.1s"),
-	}
-
-	wkr := newWorker(t, st, httpStub, nil, pub, clk, "w1")
-
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("Process() err = %v", err)
-	}
-
-	if !deliv.acked.Load() {
-		t.Fatal("expected ack after retryable outcome")
-	}
+	pub := new(recOutbox{})
+	st := runSingleProcess(
+		t,
+		5,
+		new(stubHTTP{code: http.StatusServiceUnavailable}),
+		pub,
+		retryAckExpect("jobs.delay.1s", 1),
+	)
 
 	intents := pub.snapshot()
 	if len(intents) != 1 || intents[0].Kind != dispatch.IntentRetry || intents[0].Queue != "jobs.delay.1s" {
-		t.Fatalf("published intents = %+v, want single retry intent", intents)
+		t.Fatalf("published intents = %+v, want single retry intent on jobs.delay.1s", intents)
 	}
-
-	got := getJob(t, st)
-	if got.Status != domain.StatusQueued || got.AttemptsDone != 1 {
-		t.Fatalf("job = %+v", got)
+	if got := getJob(t, st); got.Status != domain.StatusQueued || got.AttemptsDone != 1 {
+		t.Fatalf("job = %+v, want queued/1", got)
 	}
 
 	pending, err := st.ListPending(t.Context(), 8)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("ListPending(): %v", err)
 	}
 	if len(pending) != 1 || pending[0].Queue != "jobs.delay.1s" {
-		t.Fatalf("pending = %+v err=%v", pending, err)
+		t.Fatalf("pending = %+v, want single jobs.delay.1s intent", pending)
 	}
 }
 
@@ -532,44 +677,15 @@ func TestProcess408And429Retryable(t *testing.T) {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			t.Parallel()
 
-			clk := newClock()
-			st := newStore(clk)
-
-			id := testJobID
-			key := testKey + http.StatusText(code)
-
-			err := st.Insert(t.Context(), enqueue.Record{
-				Payload:     []byte(`{"n":1}`),
-				ID:          id,
-				Target:      testTarget,
-				ProducerKey: key,
-				RequestHash: testHash,
-				Type:        domain.TypeHTTPPost,
-				MaxAttempts: 5,
-			})
-			if err != nil {
-				t.Fatalf("Insert() err = %v", err)
-			}
-
-			wkr := newWorker(t, st, &stubHTTP{code: code}, nil, &recOutbox{}, clk, "w1")
-
-			deliv := &memDelivery{
-				body:  jobBody(t),
-				onAck: assertPersistedAtAck(t, st, domain.StatusQueued, dispatch.IntentRetry, "jobs.delay.1s"),
-			}
-
-			err = wkr.Process(t.Context(), deliv)
-			if err != nil {
-				t.Fatalf("Process() err = %v", err)
-			}
-
-			if !deliv.acked.Load() {
-				t.Fatalf("expected ack for %d", code)
-			}
-
-			got := getJob(t, st)
-			if got.Status != domain.StatusQueued {
-				t.Fatalf("status = %s for %d", got.Status, code)
+			st := runSingleProcess(
+				t,
+				5,
+				new(stubHTTP{code: code}),
+				new(recOutbox{}),
+				retryAckExpect("jobs.delay.1s", 1),
+			)
+			if got := getJob(t, st); got.Status != domain.StatusQueued {
+				t.Fatalf("status = %s for %d, want %s", got.Status, code, domain.StatusQueued)
 			}
 		})
 	}
@@ -578,550 +694,176 @@ func TestProcess408And429Retryable(t *testing.T) {
 func TestProcess404FailFastDead(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	wkr := newWorker(t, st, &stubHTTP{code: http.StatusNotFound}, nil, &recOutbox{}, clk, "w1")
-	deliv := &memDelivery{
-		body:  jobBody(t),
-		onAck: assertPersistedAtAck(t, st, domain.StatusDead, dispatch.IntentDLQ, domain.QueueDLQ),
-	}
-
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("Process() err = %v", err)
-	}
-
-	if !deliv.acked.Load() {
-		t.Fatal("expected ack after terminal 404")
-	}
-
-	got := getJob(t, st)
-	if got.Status != domain.StatusDead || got.AttemptsDone != 1 {
-		t.Fatalf("job = %+v", got)
+	st := runSingleProcess(t, 5, new(stubHTTP{code: http.StatusNotFound}), new(recOutbox{}), deadAckExpect(1))
+	if got := getJob(t, st); got.Status != domain.StatusDead || got.AttemptsDone != 1 {
+		t.Fatalf("job = %+v, want dead/1", got)
 	}
 }
 
 func TestProcessExhaustRetryableDead(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 1)
-
-	wkr := newWorker(t, st, &stubHTTP{code: http.StatusBadGateway}, nil, &recOutbox{}, clk, "w1")
-	deliv := &memDelivery{
-		body:  jobBody(t),
-		onAck: assertPersistedAtAck(t, st, domain.StatusDead, dispatch.IntentDLQ, domain.QueueDLQ),
-	}
-
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("Process() err = %v", err)
-	}
-
-	if !deliv.acked.Load() {
-		t.Fatal("expected ack after exhausted retries")
-	}
-
-	got := getJob(t, st)
-	if got.Status != domain.StatusDead {
-		t.Fatalf("status = %s", got.Status)
+	st := runSingleProcess(t, 1, new(stubHTTP{code: http.StatusBadGateway}), new(recOutbox{}), deadAckExpect(1))
+	if got := getJob(t, st); got.Status != domain.StatusDead {
+		t.Fatalf("status = %s, want %s", got.Status, domain.StatusDead)
 	}
 }
 
 func TestProcessSSRFAndThreeXX(t *testing.T) {
 	t.Parallel()
 
-	t.Run("blocked", func(t *testing.T) {
-		t.Parallel()
+	cases := [...]struct {
+		client *stubHTTP
+		name   string
+	}{
+		{name: "blocked", client: new(stubHTTP{err: deliver.ErrBlocked})},
+		{name: "301", client: new(stubHTTP{code: http.StatusMovedPermanently})},
+	}
 
-		clk := newClock()
-		st := newStore(clk)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		mustInsert(t, st, 5)
-
-		deliv := &memDelivery{
-			body:  jobBody(t),
-			onAck: assertPersistedAtAck(t, st, domain.StatusDead, dispatch.IntentDLQ, domain.QueueDLQ),
-		}
-		wkr := newWorker(t, st, &stubHTTP{err: deliver.ErrBlocked}, nil, &recOutbox{}, clk, "w1")
-		err := wkr.Process(t.Context(), deliv)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !deliv.acked.Load() {
-			t.Fatalf("Process() err = %v acked=%v", err, deliv.acked.Load())
-		}
-
-		if getJob(t, st).Status != domain.StatusDead {
-			t.Fatal("want dead")
-		}
-	})
-
-	t.Run("301", func(t *testing.T) {
-		t.Parallel()
-
-		clk := newClock()
-		st := newStore(clk)
-
-		err := st.Insert(t.Context(), enqueue.Record{
-			Payload:     []byte(`{"n":1}`),
-			ID:          testJobID,
-			Target:      testTarget,
-			ProducerKey: "idem-301",
-			RequestHash: testHash,
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 5,
+			st := runSingleProcess(t, 5, tc.client, new(recOutbox{}), deadAckExpect(1))
+			if got := getJob(t, st); got.Status != domain.StatusDead {
+				t.Fatalf("status = %s, want %s", got.Status, domain.StatusDead)
+			}
 		})
-		if err != nil {
-			t.Fatalf("Insert() err = %v", err)
-		}
+	}
+}
 
-		deliv := &memDelivery{
-			body:  jobBody(t),
-			onAck: assertPersistedAtAck(t, st, domain.StatusDead, dispatch.IntentDLQ, domain.QueueDLQ),
-		}
-		wkr := newWorker(t, st, &stubHTTP{code: http.StatusMovedPermanently}, nil, &recOutbox{}, clk, "w1")
-		err = wkr.Process(t.Context(), deliv)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+func TestDelayBucketRouting(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, 5)
+
+	httpStub := new(seqHTTP{
+		codes: []int{
+			http.StatusInternalServerError,
+			http.StatusInternalServerError,
+			http.StatusOK,
+		},
+	})
+	wkr := newWorker(t, st, httpStub, new(stubAux{}), nil, clk, "w2")
+	body := jobBody(t)
+
+	steps := [...]struct {
+		queue   string
+		advance time.Duration
+	}{
+		{queue: "jobs.delay.1s", advance: time.Second},
+		{queue: "jobs.delay.2s", advance: 2 * time.Second},
+	}
+
+	for i, step := range steps {
+		deliv := new(memDelivery{
+			body:  body,
+			onAck: assertPersistedAtAck(t, st, retryAckExpect(step.queue, i+1)),
+		})
+		if err := wkr.Process(t.Context(), deliv); err != nil {
+			t.Fatalf("attempt %d Process(): %v", i+1, err)
 		}
 		if !deliv.acked.Load() {
-			t.Fatalf("Process() err = %v acked=%v", err, deliv.acked.Load())
+			t.Fatalf("attempt %d not acked", i+1)
 		}
 
-		if getJob(t, st).Status != domain.StatusDead {
-			t.Fatal("want dead")
-		}
-	})
+		clk.Add(step.advance)
+	}
+
+	final := new(memDelivery{body: body})
+	if err := wkr.Process(t.Context(), final); err != nil {
+		t.Fatalf("attempt 3 Process(): %v", err)
+	}
+	if !final.acked.Load() {
+		t.Fatal("attempt 3 not acked")
+	}
+
+	if got := getJob(t, st); got.Status != domain.StatusSucceeded || got.AttemptsDone != 3 || httpStub.n.Load() != 3 {
+		t.Fatalf("status=%s attempts=%d posts=%d, want succeeded/3/3",
+			got.Status, got.AttemptsDone, httpStub.n.Load())
+	}
 }
 
 func TestProcessGhostMalformedDLQ(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
+	t.Run("ghost", func(t *testing.T) {
+		t.Parallel()
 
-	aux := &stubAux{}
-	httpStub := &stubHTTP{code: http.StatusOK}
-
-	wkr := newWorker(t, st, httpStub, aux, &recOutbox{}, clk, "w1")
-
-	ghost := &memDelivery{body: jobBody(t)}
-	err := wkr.Process(t.Context(), ghost)
-	if err != nil {
-		t.Fatalf("ghost Process() err = %v", err)
-	}
-
-	if !ghost.acked.Load() || httpStub.n.Load() != 0 || len(aux.bodies) != 1 {
-		t.Fatalf("ghost acked=%v posts=%d dlq=%d", ghost.acked.Load(), httpStub.n.Load(), len(aux.bodies))
-	}
-
-	parsed, err := broker.ParseDLQ(aux.bodies[0])
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if parsed.Reason != "missing_document" || parsed.JobID != testJobID {
-		t.Fatalf("ghost dlq = %+v err=%v", parsed, err)
-	}
-
-	raw := []byte(`{`)
-
-	malformed := &memDelivery{body: raw}
-	err = wkr.Process(t.Context(), malformed)
-	if err != nil {
-		t.Fatalf("malformed Process() err = %v", err)
-	}
-
-	if !malformed.acked.Load() || len(aux.bodies) != 2 {
-		t.Fatal("malformed not acked")
-	}
-
-	parsed, err = broker.ParseDLQ(aux.bodies[1])
-	sum := sha256.Sum256(raw)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if parsed.Reason != "malformed_message" || parsed.JobID != "" ||
-		parsed.BodySHA256 != hex.EncodeToString(sum[:]) || parsed.BodySize == nil || *parsed.BodySize != 1 {
-		t.Fatalf("malformed dlq = %+v err=%v", parsed, err)
-	}
-}
-
-func TestProcessAuxFailLeavesUnacked(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := newStore(clk)
-
-	aux := &stubAux{err: errors.New("nack")}
-
-	wkr := newWorker(t, st, &stubHTTP{code: http.StatusOK}, aux, &recOutbox{}, clk, "w1")
-	deliv := &memDelivery{body: []byte(`not-json`)}
-
-	err := wkr.Process(t.Context(), deliv)
-	if err == nil {
-		t.Fatal("Process() err = nil")
-	}
-
-	if deliv.acked.Load() {
-		t.Fatal("acked after aux nack")
-	}
-}
-
-func TestProcessSkipHTTPOnTerminalAndNotBefore(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := newWorker(t, st, httpStub, nil, &recOutbox{}, clk, "w1")
-
-	err := wkr.Process(t.Context(), &memDelivery{body: jobBody(t)})
-	if err != nil {
-		t.Fatalf("success Process() err = %v", err)
-	}
-
-	second := &memDelivery{body: jobBody(t)}
-	err = wkr.Process(t.Context(), second)
-	if err != nil {
-		t.Fatalf("terminal Process() err = %v", err)
-	}
-
-	if httpStub.n.Load() != 1 || !second.acked.Load() {
-		t.Fatalf("posts=%d acked=%v", httpStub.n.Load(), second.acked.Load())
-	}
-
-	clk2 := newClock()
-	st2 := newStore(clk2)
-	err = st2.Insert(t.Context(), enqueue.Record{
-		Payload:     []byte(`{"n":1}`),
-		ID:          testJobID,
-		Target:      testTarget,
-		ProducerKey: "idem-nb",
-		RequestHash: testHash,
-		Type:        domain.TypeHTTPPost,
-		MaxAttempts: 5,
-	})
-	if err != nil {
-		t.Fatalf("Insert() err = %v", err)
-	}
-
-	http2 := &stubHTTP{code: http.StatusServiceUnavailable}
-	wkr2 := newWorker(t, st2, http2, nil, &recOutbox{}, clk2, "w1")
-	err = wkr2.Process(t.Context(), &memDelivery{body: jobBody(t)})
-	if err != nil {
-		t.Fatalf("503 Process() err = %v", err)
-	}
-
-	early := &memDelivery{body: jobBody(t)}
-	err = wkr2.Process(t.Context(), early)
-	if err != nil {
-		t.Fatalf("early Process() err = %v", err)
-	}
-
-	if http2.n.Load() != 1 || !early.acked.Load() {
-		t.Fatalf("not_before posts=%d acked=%v", http2.n.Load(), early.acked.Load())
-	}
-
-	pending, err := st2.ListPending(t.Context(), 8)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(pending) != 1 || pending[0].Queue != "jobs.delay.1s" {
-		t.Fatalf("early ack mutated pending = %+v err=%v", pending, err)
-	}
-
-	_, err = st2.Claim(t.Context(), deliver.ClaimIn{ID: testJobID, WorkerID: "late"})
-	if !errors.Is(err, persist.ErrNotDue) {
-		t.Fatalf("Claim() after early ack err = %v, want ErrNotDue", err)
-	}
-}
-
-func TestProcessTwoWorkersOneClaim(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-
-	w1 := newWorker(t, st, httpStub, nil, &recOutbox{}, clk, "alpha")
-	w2 := newWorker(t, st, httpStub, nil, &recOutbox{}, clk, "beta")
-
-	d1 := &memDelivery{body: jobBody(t)}
-	d2 := &memDelivery{body: jobBody(t)}
-
-	var wg sync.WaitGroup
-
-	wg.Go(func() {
-		err := w1.Process(t.Context(), d1)
+		dlqBody := processToAuxDLQ(t, jobBody(t))
+		parsed, err := broker.ParseDLQ(dlqBody)
 		if err != nil {
-			t.Errorf("w1 err = %v", err)
+			t.Fatalf("ParseDLQ(): %v", err)
+		}
+		if parsed.Reason != "missing_document" || parsed.JobID != testJobID {
+			t.Fatalf("ghost dlq = %+v, want reason=missing_document job_id=%s", parsed, testJobID)
 		}
 	})
-	wg.Go(func() {
-		err := w2.Process(t.Context(), d2)
-		if err != nil {
-			t.Errorf("w2 err = %v", err)
-		}
+
+	t.Run("malformed", func(t *testing.T) {
+		t.Parallel()
+
+		raw := []byte(`{`)
+		assertMalformedDLQ(t, processToAuxDLQ(t, raw), raw)
 	})
-	wg.Wait()
-
-	if httpStub.n.Load() != 1 {
-		t.Fatalf("posts = %d, want 1", httpStub.n.Load())
-	}
-
-	if !d1.acked.Load() || !d2.acked.Load() {
-		t.Fatal("both deliveries must ack")
-	}
 }
 
-func TestProcessAckOnSkipClaims(t *testing.T) {
+func TestProcessMalformedBodies(t *testing.T) {
 	t.Parallel()
 
-	httpStub := &stubHTTP{code: http.StatusOK}
-	for _, err := range [...]error{
-		deliver.ErrNotRunning,
-		deliver.ErrClaimLost,
-		deliver.ErrLeaseHeld,
-		deliver.ErrNotDue,
-		deliver.ErrTerminal,
-	} {
-		deliv := &memDelivery{body: jobBody(t)}
-		wkr := newWorker(t, skipJobs{err: err}, httpStub, nil, &recOutbox{}, newClock(), "w1")
-		procErr := wkr.Process(t.Context(), deliv)
-		if procErr != nil {
-			t.Fatalf("unexpected error: %v", procErr)
-		}
-		if !deliv.acked.Load() || httpStub.n.Load() != 0 {
-			t.Fatalf("%v: err=%v acked=%v posts=%d", err, procErr, deliv.acked.Load(), httpStub.n.Load())
-		}
-	}
-}
-
-func TestProcessClaimUnknownErrorDoesNotAck(t *testing.T) {
-	t.Parallel()
-
-	want := errors.New("mongo unavailable")
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	deliv := &memDelivery{body: jobBody(t)}
-
-	wkr := newWorker(t, skipJobs{err: want}, httpStub, nil, &recOutbox{}, newClock(), "w1")
-
-	err := wkr.Process(t.Context(), deliv)
-	if !errors.Is(err, want) {
-		t.Fatalf("Process() err = %v, want mongo unavailable", err)
+	cases := [...]struct {
+		name string
+		body []byte
+	}{
+		{name: "empty", body: nil},
+		{name: "short_job_id", body: []byte(`{"job_id":"aa"}`)},
+		{name: "trailing_bytes", body: []byte(`{"job_id":"` + testJobID + `"}0`)},
 	}
 
-	if deliv.acked.Load() || httpStub.n.Load() != 0 {
-		t.Fatalf("unknown claim err acked=%v posts=%d", deliv.acked.Load(), httpStub.n.Load())
-	}
-}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-func (s skipJobs) Claim(_ context.Context, _ deliver.ClaimIn) (deliver.ClaimOut, error) {
-	return deliver.ClaimOut{}, s.err
-}
-
-func (skipJobs) CommitOutcome(_ context.Context, _ deliver.OutcomeIn) (dispatch.Intent, error) {
-	return dispatch.Intent{}, errors.New("must not commit")
-}
-
-func TestProcessDeliveryCap(t *testing.T) {
-	t.Parallel()
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	pub := &recOutbox{}
-	deliv := &memDelivery{body: jobBody(t)}
-
-	wkr := newWorker(t, capJobs{}, httpStub, nil, pub, newClock(), "w1")
-
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("Process() err = %v", err)
-	}
-
-	intents := pub.snapshot()
-	if httpStub.n.Load() != 0 || !deliv.acked.Load() || len(intents) != 1 || intents[0].Kind != dispatch.IntentDLQ {
-		t.Fatalf("cap path posts=%d acked=%v intents=%+v", httpStub.n.Load(), deliv.acked.Load(), intents)
-	}
-}
-
-func TestProcessCommitFailDoesNotAck(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	deliv := &memDelivery{body: jobBody(t)}
-	failHTTP := &stubHTTP{code: http.StatusOK}
-
-	assertCommitFailNoAck(t, st, clk, failHTTP, deliv)
-}
-
-func TestProcessCommitFailThenRecoverDuplicatesPOST(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := persistmem.New(clk.now, time.Millisecond)
-
-	mustInsert(t, st, 5)
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	first := &memDelivery{body: jobBody(t)}
-
-	assertCommitFailNoAck(t, st, clk, httpStub, first)
-
-	if httpStub.n.Load() != 1 {
-		t.Fatalf("posts = %d, want 1 before recover", httpStub.n.Load())
-	}
-
-	clk.add(2 * time.Millisecond)
-
-	ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !ok {
-		t.Fatalf("recover ok=%v err=%v", ok, err)
-	}
-
-	second := &memDelivery{body: jobBody(t)}
-	wkr2 := newWorker(t, st, httpStub, nil, &recOutbox{}, clk, "w2")
-
-	err = wkr2.Process(t.Context(), second)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !second.acked.Load() {
-		t.Fatalf("redelivery err=%v acked=%v", err, second.acked.Load())
-	}
-
-	if httpStub.n.Load() < 2 {
-		t.Fatalf("AT-CRASH-01 duplicate POST posts=%d, want ≥2", httpStub.n.Load())
-	}
-}
-
-func TestProcessOutboxPublishFailStillAcks(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	deliv := &memDelivery{body: jobBody(t)}
-	wkr := newWorker(
-		t,
-		st,
-		&stubHTTP{code: http.StatusServiceUnavailable},
-		nil,
-		&recOutbox{err: errors.New("confirm")},
-		clk,
-		"w1",
-	)
-
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !deliv.acked.Load() {
-		t.Fatalf("err=%v acked=%v", err, deliv.acked.Load())
-	}
-
-	if getJob(t, st).Status != domain.StatusQueued {
-		t.Fatal("mongo must be queued for retry")
+			assertMalformedDLQ(t, processToAuxDLQ(t, tc.body), tc.body)
+		})
 	}
 }
 
 func TestProcessUnknownJSONIsMalformed(t *testing.T) {
 	t.Parallel()
 
-	aux := &stubAux{}
-	wkr := newWorker(t, newStore(newClock()), &stubHTTP{code: http.StatusOK}, aux, &recOutbox{}, newClock(), "w1")
 	body, err := jsonv2.Marshal(map[string]string{"job_id": testJobID, "extra": "x"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Marshal(): %v", err)
 	}
 
-	deliv := &memDelivery{body: body}
-	err = wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !deliv.acked.Load() || len(aux.bodies) != 1 {
-		t.Fatalf("extra field must be malformed dlq")
-	}
+	assertMalformedDLQ(t, processToAuxDLQ(t, body), body)
 }
 
-func TestProcessClipsLocalError(t *testing.T) {
+func TestProcessAuxFailLeavesUnacked(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-
-	mustInsert(t, st, 5)
-
-	deliv := &memDelivery{body: jobBody(t)}
-	wkr := newWorker(t, st, &stubHTTP{err: errors.New(strings.Repeat("e", 2000))}, nil, &recOutbox{}, clk, "w1")
-	err := wkr.Process(t.Context(), deliv)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !deliv.acked.Load() {
-		t.Fatalf("Process() err = %v acked=%v", err, deliv.acked.Load())
-	}
-
-	got := getJob(t, st)
-	if len(got.Attempts) != 1 || len([]rune(got.Attempts[0].Error)) != 1024 {
-		t.Fatalf("error runes = %d want 1024", len([]rune(got.Attempts[0].Error)))
-	}
+	assertAuxFailureLeavesUnacked(t, []byte(`not-json`))
 }
 
 func TestProcessGhostAuxFailLeavesUnacked(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-
-	aux := &stubAux{err: errors.New("nack")}
-	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := newWorker(t, st, httpStub, aux, &recOutbox{}, clk, "w1")
-	deliv := &memDelivery{body: jobBody(t)}
-
-	err := wkr.Process(t.Context(), deliv)
-	if err == nil {
-		t.Fatal("Process() err = nil")
-	}
-
-	if deliv.acked.Load() || httpStub.n.Load() != 0 {
-		t.Fatalf("ghost aux fail acked=%v posts=%d", deliv.acked.Load(), httpStub.n.Load())
-	}
+	assertAuxFailureLeavesUnacked(t, jobBody(t))
 }
 
 func TestProcessNilAuxiliary(t *testing.T) {
 	t.Parallel()
 
-	deliv := &memDelivery{body: jobBody(t)}
-	wkr := newWorker(t, newStore(newClock()), &stubHTTP{code: http.StatusOK}, nil, &recOutbox{}, newClock(), "w1")
+	clk := newClock()
+	deliv := new(memDelivery{body: jobBody(t)})
+	wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
 
-	err := wkr.Process(t.Context(), deliv)
-	if !errors.Is(err, worker.ErrAuxiliary) {
-		t.Fatalf("Process() err = %v, want ErrAuxiliary", err)
+	if err := wkr.Process(t.Context(), deliv); !errors.Is(err, worker.ErrAuxiliary) {
+		t.Fatalf("Process() err = %v, want %v", err, worker.ErrAuxiliary)
 	}
-
 	if deliv.acked.Load() {
 		t.Fatal("acked without auxiliary")
 	}
@@ -1130,14 +872,338 @@ func TestProcessNilAuxiliary(t *testing.T) {
 func TestProcessUnconfiguredReturnsErrUnconfigured(t *testing.T) {
 	t.Parallel()
 
-	var nilWorker *worker.Worker
-	if err := nilWorker.Process(t.Context(), &memDelivery{}); !errors.Is(err, worker.ErrUnconfigured) {
-		t.Fatalf("nil worker err = %v", err)
+	t.Run("nil_worker", func(t *testing.T) {
+		t.Parallel()
+
+		var nilWorker *worker.Worker
+		if err := nilWorker.Process(t.Context(), new(memDelivery{})); !errors.Is(err, worker.ErrUnconfigured) {
+			t.Fatalf("Process() err = %v, want %v", err, worker.ErrUnconfigured)
+		}
+	})
+
+	t.Run("missing_parse_enqueue", func(t *testing.T) {
+		t.Parallel()
+
+		wkr := worker.New(
+			newStore(newClock()),
+			new(stubHTTP{code: http.StatusOK}),
+			nil,
+			new(stubAux{}),
+			nil,
+			worker.Config{},
+		)
+		if err := wkr.Process(
+			t.Context(),
+			new(memDelivery{body: jobBody(t)}),
+		); !errors.Is(
+			err,
+			worker.ErrUnconfigured,
+		) {
+			t.Fatalf("Process() err = %v, want %v", err, worker.ErrUnconfigured)
+		}
+	})
+}
+
+func TestProcessSkipHTTPOnTerminalAndNotBefore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("terminal", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newClock()
+		st := newStore(clk)
+		mustInsert(t, st, 5)
+
+		httpStub := new(stubHTTP{code: http.StatusOK})
+		wkr := newWorker(t, st, httpStub, nil, new(recOutbox{}), clk, "w1")
+
+		if err := wkr.Process(t.Context(), new(memDelivery{body: jobBody(t)})); err != nil {
+			t.Fatalf("first Process(): %v", err)
+		}
+
+		second := new(memDelivery{body: jobBody(t)})
+		if err := wkr.Process(t.Context(), second); err != nil {
+			t.Fatalf("terminal Process(): %v", err)
+		}
+		if httpStub.n.Load() != 1 || !second.acked.Load() {
+			t.Fatalf("posts=%d acked=%v, want 1/true", httpStub.n.Load(), second.acked.Load())
+		}
+	})
+
+	t.Run("not_before", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newClock()
+		st := newStore(clk)
+		mustInsert(t, st, 5)
+
+		httpStub := new(stubHTTP{code: http.StatusServiceUnavailable})
+		wkr := newWorker(t, st, httpStub, nil, new(recOutbox{}), clk, "w1")
+
+		if err := wkr.Process(t.Context(), new(memDelivery{body: jobBody(t)})); err != nil {
+			t.Fatalf("503 Process(): %v", err)
+		}
+
+		early := new(memDelivery{body: jobBody(t)})
+		if err := wkr.Process(t.Context(), early); err != nil {
+			t.Fatalf("early Process(): %v", err)
+		}
+		if httpStub.n.Load() != 1 || !early.acked.Load() {
+			t.Fatalf("posts=%d acked=%v, want 1/true", httpStub.n.Load(), early.acked.Load())
+		}
+
+		pending, err := st.ListPending(t.Context(), 8)
+		if err != nil {
+			t.Fatalf("ListPending(): %v", err)
+		}
+		if len(pending) != 1 || pending[0].Queue != "jobs.delay.1s" {
+			t.Fatalf("early ack mutated pending = %+v, want single jobs.delay.1s intent", pending)
+		}
+
+		if _, err := st.Claim(
+			t.Context(),
+			deliver.ClaimIn{ID: testJobID, WorkerID: "late"},
+		); !errors.Is(
+			err,
+			persist.ErrNotDue,
+		) {
+			t.Fatalf("Claim() err = %v, want %v", err, persist.ErrNotDue)
+		}
+	})
+}
+
+func TestProcessTwoWorkersOneClaim(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		clk := newClock()
+		st := newStore(clk)
+		mustInsert(t, st, 5)
+
+		httpStub := new(stubHTTP{code: http.StatusOK})
+		w1 := newWorker(t, st, httpStub, nil, new(recOutbox{}), clk, "alpha")
+		w2 := newWorker(t, st, httpStub, nil, new(recOutbox{}), clk, "beta")
+		d1 := new(memDelivery{body: jobBody(t)})
+		d2 := new(memDelivery{body: jobBody(t)})
+
+		start := make(chan struct{})
+		for _, tc := range [...]struct {
+			wkr   *worker.Worker
+			deliv *memDelivery
+			name  string
+		}{
+			{name: "alpha", wkr: w1, deliv: d1},
+			{name: "beta", wkr: w2, deliv: d2},
+		} {
+			go func() {
+				<-start
+				if err := tc.wkr.Process(t.Context(), tc.deliv); err != nil {
+					t.Errorf("%s Process(): %v", tc.name, err)
+				}
+			}()
+		}
+
+		synctest.Wait()
+		close(start)
+		synctest.Wait()
+
+		if httpStub.n.Load() != 1 {
+			t.Fatalf("posts = %d, want 1", httpStub.n.Load())
+		}
+		if !d1.acked.Load() || !d2.acked.Load() {
+			t.Fatalf("acked = (%v, %v), want both true", d1.acked.Load(), d2.acked.Load())
+		}
+	})
+}
+
+func TestProcessAckOnSkipClaims(t *testing.T) {
+	t.Parallel()
+
+	for _, claimErr := range [...]error{
+		deliver.ErrNotRunning,
+		deliver.ErrClaimLost,
+		deliver.ErrLeaseHeld,
+		deliver.ErrNotDue,
+		deliver.ErrTerminal,
+	} {
+		t.Run(claimErr.Error(), func(t *testing.T) {
+			t.Parallel()
+
+			httpStub := new(stubHTTP{code: http.StatusOK})
+			deliv := new(memDelivery{body: jobBody(t)})
+			wkr := newWorker(t, skipJobs{err: claimErr}, httpStub, nil, new(recOutbox{}), newClock(), "w1")
+
+			if err := wkr.Process(t.Context(), deliv); err != nil {
+				t.Fatalf("Process(): %v", err)
+			}
+			if !deliv.acked.Load() || httpStub.n.Load() != 0 {
+				t.Fatalf("acked=%v posts=%d, want true/0", deliv.acked.Load(), httpStub.n.Load())
+			}
+		})
+	}
+}
+
+func TestProcessClaimUnknownErrorDoesNotAck(t *testing.T) {
+	t.Parallel()
+
+	want := errors.New("mongo unavailable")
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	deliv := new(memDelivery{body: jobBody(t)})
+	wkr := newWorker(t, skipJobs{err: want}, httpStub, nil, new(recOutbox{}), newClock(), "w1")
+
+	if err := wkr.Process(t.Context(), deliv); !errors.Is(err, want) {
+		t.Fatalf("Process() err = %v, want %v", err, want)
+	}
+	if deliv.acked.Load() || httpStub.n.Load() != 0 {
+		t.Fatalf("acked=%v posts=%d, want false/0", deliv.acked.Load(), httpStub.n.Load())
+	}
+}
+
+func TestProcessDeliveryCap(t *testing.T) {
+	t.Parallel()
+
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	pub := new(recOutbox{})
+	deliv := new(memDelivery{body: jobBody(t)})
+	wkr := newWorker(t, capJobs{}, httpStub, nil, pub, newClock(), "w1")
+
+	if err := wkr.Process(t.Context(), deliv); err != nil {
+		t.Fatalf("Process(): %v", err)
 	}
 
-	wkr := worker.New(newStore(newClock()), &stubHTTP{code: http.StatusOK}, nil, &stubAux{}, nil, worker.Config{})
-	if err := wkr.Process(t.Context(), &memDelivery{body: jobBody(t)}); !errors.Is(err, worker.ErrUnconfigured) {
-		t.Fatalf("missing ParseEnqueue err = %v", err)
+	intents := pub.snapshot()
+	if httpStub.n.Load() != 0 || !deliv.acked.Load() || len(intents) != 1 || intents[0].Kind != dispatch.IntentDLQ {
+		t.Fatalf("posts=%d acked=%v intents=%+v, want 0/true/[DLQ]",
+			httpStub.n.Load(), deliv.acked.Load(), intents)
+	}
+}
+
+func TestProcessDeliveryCapRealStoreATDELIV01(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := persistmem.New(clk.Now, time.Millisecond)
+	mustInsert(t, st, 1)
+
+	for range 4 {
+		if _, err := st.Claim(t.Context(), deliver.ClaimIn{ID: testJobID, WorkerID: "crashed"}); err != nil {
+			t.Fatalf("Claim(): %v", err)
+		}
+		clk.Add(2 * time.Millisecond)
+		mustRecoverLease(t, st, testJobID)
+	}
+
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	pub := new(recOutbox{})
+	deliv := new(memDelivery{
+		body:  jobBody(t),
+		onAck: assertPersistedAtAck(t, st, deadAckExpect(0)),
+	})
+
+	wkr := newWorker(t, st, httpStub, nil, pub, clk, "w1")
+	if err := wkr.Process(t.Context(), deliv); err != nil {
+		t.Fatalf("Process(): %v", err)
+	}
+	if httpStub.n.Load() != 0 || !deliv.acked.Load() {
+		t.Fatalf("posts=%d acked=%v, want 0/true (AT-DELIV-01)", httpStub.n.Load(), deliv.acked.Load())
+	}
+
+	intents := pub.snapshot()
+	if len(intents) != 1 || intents[0].Kind != dispatch.IntentDLQ || intents[0].Queue != domain.QueueDLQ {
+		t.Fatalf("published = %+v, want single DLQ intent", intents)
+	}
+}
+
+func TestProcessCommitFailDoesNotAck(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, 5)
+
+	assertCommitFailNoAck(t, st, clk, new(stubHTTP{code: http.StatusOK}), new(memDelivery{body: jobBody(t)}))
+}
+
+func TestProcessCommitFailThenRecoverDuplicatesPOST(t *testing.T) {
+	t.Parallel()
+
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	runCommitFailThenRecover(t, httpStub, func() {
+		if httpStub.n.Load() != 1 {
+			t.Fatalf("posts = %d, want 1 before recover", httpStub.n.Load())
+		}
+	})
+
+	if httpStub.n.Load() < 2 {
+		t.Fatalf("AT-CRASH-01 duplicate POST posts=%d, want >= 2", httpStub.n.Load())
+	}
+}
+
+func TestProcessCrashRecoveryReusesOutboundKeyATIDEM07(t *testing.T) {
+	t.Parallel()
+
+	httpRec := new(recordKeyHTTP{})
+	runCommitFailThenRecover(t, httpRec, nil)
+
+	wantKey := "hopper/" + testJobID + "/0/1"
+	want := []string{wantKey, wantKey}
+	if keys := httpRec.snapshot(); !slices.Equal(keys, want) {
+		t.Fatalf("outbound keys = %v, want %v (AT-IDEM-07)", keys, want)
+	}
+}
+
+func TestProcessOutboxPublishFailStillAcks(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, 5)
+
+	deliv := new(memDelivery{body: jobBody(t)})
+	wkr := newWorker(
+		t,
+		st,
+		new(stubHTTP{code: http.StatusServiceUnavailable}),
+		nil,
+		new(recOutbox{err: errors.New("confirm")}),
+		clk,
+		"w1",
+	)
+
+	if err := wkr.Process(t.Context(), deliv); err != nil {
+		t.Fatalf("Process(): %v", err)
+	}
+	if !deliv.acked.Load() {
+		t.Fatal("expected ack despite outbox publish failure")
+	}
+	if got := getJob(t, st); got.Status != domain.StatusQueued {
+		t.Fatalf("status = %s, want %s", got.Status, domain.StatusQueued)
+	}
+}
+
+func TestProcessClipsLocalError(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, 5)
+
+	deliv := new(memDelivery{body: jobBody(t)})
+	wkr := newWorker(t, st, new(stubHTTP{err: errors.New(strings.Repeat("e", 2000))}), nil, new(recOutbox{}), clk, "w1")
+
+	if err := wkr.Process(t.Context(), deliv); err != nil {
+		t.Fatalf("Process(): %v", err)
+	}
+	if !deliv.acked.Load() {
+		t.Fatal("expected delivery ack")
+	}
+
+	got := getJob(t, st)
+	if len(got.Attempts) != 1 {
+		t.Fatalf("attempts = %d, want 1", len(got.Attempts))
+	}
+	if gotRunes := utf8.RuneCountInString(got.Attempts[0].Error); gotRunes != maxErrorRunes {
+		t.Fatalf("error runes = %d, want %d", gotRunes, maxErrorRunes)
 	}
 }
 
@@ -1146,348 +1212,172 @@ func TestProcessAckFailAfterSuccessThenRedelivery(t *testing.T) {
 
 	clk := newClock()
 	st := newStore(clk)
-
 	mustInsert(t, st, 5)
 
-	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := newWorker(t, st, httpStub, nil, &recOutbox{}, clk, "w1")
-	first := &memDelivery{body: jobBody(t), ackErr: errors.New("channel")}
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	wkr := newWorker(t, st, httpStub, nil, new(recOutbox{}), clk, "w1")
+	first := new(memDelivery{body: jobBody(t), ackErr: errors.New("channel")})
 
-	err := wkr.Process(t.Context(), first)
-	if err == nil {
-		t.Fatal("expected error, got nil")
+	if err := wkr.Process(t.Context(), first); err == nil {
+		t.Fatal("Process() err = nil, want ack error")
 	}
 	if first.acked.Load() {
-		t.Fatalf("ack fail err=%v acked=%v", err, first.acked.Load())
+		t.Fatal("first delivery marked acked despite ack error")
 	}
-
 	if httpStub.n.Load() != 1 {
 		t.Fatalf("posts = %d, want 1", httpStub.n.Load())
 	}
-
-	got := getJob(t, st)
-	if got.Status != domain.StatusSucceeded {
-		t.Fatalf("status = %s, want succeeded", got.Status)
+	if got := getJob(t, st); got.Status != domain.StatusSucceeded {
+		t.Fatalf("status = %s, want %s", got.Status, domain.StatusSucceeded)
 	}
 
-	second := &memDelivery{body: jobBody(t)}
-	err = wkr.Process(t.Context(), second)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	second := new(memDelivery{body: jobBody(t)})
+	if err := wkr.Process(t.Context(), second); err != nil {
+		t.Fatalf("redelivery Process(): %v", err)
 	}
 	if !second.acked.Load() {
-		t.Fatalf("redelivery err=%v acked=%v", err, second.acked.Load())
+		t.Fatal("redelivery not acked")
 	}
-
 	if httpStub.n.Load() != 1 {
 		t.Fatalf("second POST after mongo success posts=%d (AT-CRASH-02)", httpStub.n.Load())
-	}
-}
-
-func TestProcessMalformedBodies(t *testing.T) {
-	t.Parallel()
-
-	bodies := [...][]byte{
-		{},
-		[]byte(`{"job_id":"aa"}`),
-		[]byte(`{"job_id":"` + testJobID + `"}0`),
-	}
-
-	for _, body := range bodies {
-		aux := &stubAux{}
-		httpStub := &stubHTTP{code: http.StatusOK}
-		wkr := newWorker(t, newStore(newClock()), httpStub, aux, &recOutbox{}, newClock(), "w1")
-		deliv := &memDelivery{body: body}
-
-		err := wkr.Process(t.Context(), deliv)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !deliv.acked.Load() || httpStub.n.Load() != 0 || len(aux.bodies) != 1 {
-			t.Fatalf("body=%q err=%v acked=%v posts=%d dlq=%d",
-				body, err, deliv.acked.Load(), httpStub.n.Load(), len(aux.bodies))
-		}
-
-		parsed, parseErr := broker.ParseDLQ(aux.bodies[0])
-		sum := sha256.Sum256(body)
-		if parseErr != nil {
-			t.Fatalf("unexpected error: %v", parseErr)
-		}
-		if parsed.Reason != "malformed_message" || parsed.JobID != "" ||
-			parsed.BodySHA256 != hex.EncodeToString(sum[:]) {
-			t.Fatalf("dlq = %+v err=%v", parsed, parseErr)
-		}
 	}
 }
 
 func TestRunCancel(t *testing.T) {
 	t.Parallel()
 
-	src := &chanSource{ch: make(chan worker.Delivery)}
-	wkr := newWorker(t, newStore(newClock()), &stubHTTP{code: http.StatusOK}, nil, &recOutbox{}, newClock(), "w1")
-	ctx, cancel := context.WithCancel(t.Context())
+	synctest.Test(t, func(t *testing.T) {
+		clk := newClock()
+		wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
 
-	done := make(chan error, 1)
-	go func() {
-		done <- wkr.Run(ctx, src)
-	}()
-
-	cancel()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Run() err = %v", err)
-		}
-
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run() did not return")
-	}
+		runUntilIdle(t, wkr, new(chanSource{ch: make(chan worker.Delivery)}))
+	})
 }
 
 func TestRunNacksOnProcessErrorAndContinuesConsuming(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-	mustInsert(t, st, 5)
+	synctest.Test(t, func(t *testing.T) {
+		clk := newClock()
+		st := newStore(clk)
+		mustInsert(t, st, 5)
 
-	badMalformed := &memDelivery{body: []byte(`not-json`)}
-	good := &memDelivery{body: jobBody(t)}
+		badMalformed := new(memDelivery{body: []byte(`not-json`)})
+		good := new(memDelivery{body: jobBody(t)})
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+		src := new(chanSource{ch: make(chan worker.Delivery, 2)})
+		src.ch <- badMalformed
+		src.ch <- good
 
-	src := &chanSource{ch: make(chan worker.Delivery, 2)}
-	src.ch <- badMalformed
-	src.ch <- good
+		wkr := newWorker(t, st, new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
+		runUntilIdle(t, wkr, src)
 
-	httpStub := &stubHTTP{code: http.StatusOK}
-	wkr := newWorker(t, st, httpStub, nil, &recOutbox{}, clk, "w1")
-
-	done := make(chan error, 1)
-	go func() {
-		done <- wkr.Run(ctx, src)
-	}()
-
-	deadline := time.After(2 * time.Second)
-	for !good.acked.Load() {
-		select {
-		case <-deadline:
-			t.Fatalf(
-				"good delivery not acked; bad nacked=%v requeue=%v",
-				badMalformed.nacked.Load(),
-				badMalformed.requeue.Load(),
-			)
-		case <-time.After(5 * time.Millisecond):
+		if !good.acked.Load() {
+			t.Fatalf("good delivery not acked; bad nacked=%v requeue=%v",
+				badMalformed.nacked.Load(), badMalformed.requeue.Load())
 		}
-	}
-
-	cancel()
-
-	if err := <-done; err != nil {
-		t.Fatalf("Run() err = %v", err)
-	}
-
-	if !badMalformed.nacked.Load() || !badMalformed.requeue.Load() || badMalformed.acked.Load() {
-		t.Fatalf("bad delivery nacked=%v requeue=%v acked=%v",
-			badMalformed.nacked.Load(), badMalformed.requeue.Load(), badMalformed.acked.Load())
-	}
-
-	if getJob(t, st).Status != domain.StatusSucceeded {
-		t.Fatal("expected subsequent delivery to succeed")
-	}
-}
-
-func TestRunReturnsErrorWhenNackFailsOrSourceFails(t *testing.T) {
-	t.Parallel()
-
-	var nilWorker *worker.Worker
-	if err := nilWorker.Run(t.Context(), &seqSource{}); !errors.Is(err, worker.ErrUnconfigured) {
-		t.Fatalf("nil Run err = %v", err)
-	}
-
-	wkr := newWorker(t, newStore(newClock()), &stubHTTP{code: http.StatusOK}, nil, &recOutbox{}, newClock(), "w1")
-	if err := wkr.Run(t.Context(), nil); !errors.Is(err, worker.ErrUnconfigured) {
-		t.Fatalf("nil src Run err = %v", err)
-	}
-
-	nackErr := errors.New("nack channel closed")
-	bad := &memDelivery{body: []byte(`bad`), nackErr: nackErr}
-	err := wkr.Run(t.Context(), &seqSource{items: []worker.Delivery{bad}})
-	if !errors.Is(err, nackErr) {
-		t.Fatalf("Run() nack fail err = %v, want %v", err, nackErr)
-	}
-
-	srcErr := errors.New("deliveries closed")
-	err = wkr.Run(t.Context(), &seqSource{err: srcErr})
-	if !errors.Is(err, srcErr) {
-		t.Fatalf("Run() src err = %v, want %v", err, srcErr)
-	}
-}
-
-func (r *recordKeyHTTP) Post(_ context.Context, req deliver.HTTPRequest) (deliver.HTTPResult, error) {
-	r.mu.Lock()
-	r.keys = append(r.keys, domain.OutboundIdempotencyKey(req.JobID, req.Cycle, req.Attempt))
-	r.mu.Unlock()
-
-	return deliver.HTTPResult{StatusCode: http.StatusOK}, nil
-}
-
-func (r *recordKeyHTTP) snapshot() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	return append([]string(nil), r.keys...)
-}
-
-func TestProcessDeliveryCapRealStoreATDELIV01(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := persistmem.New(clk.now, time.Millisecond)
-
-	mustInsert(t, st, 1)
-
-	for range 4 {
-		if _, err := st.Claim(t.Context(), deliver.ClaimIn{ID: testJobID, WorkerID: "crashed"}); err != nil {
-			t.Fatal(err)
+		if !badMalformed.nacked.Load() || !badMalformed.requeue.Load() || badMalformed.acked.Load() {
+			t.Fatalf("bad delivery nacked=%v requeue=%v acked=%v, want true/true/false",
+				badMalformed.nacked.Load(), badMalformed.requeue.Load(), badMalformed.acked.Load())
 		}
-
-		clk.add(2 * time.Millisecond)
-
-		ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if got := getJob(t, st); got.Status != domain.StatusSucceeded {
+			t.Fatalf("status = %s, want %s", got.Status, domain.StatusSucceeded)
 		}
-		if !ok {
-			t.Fatalf("RecoverExpiredLease ok=%v err=%v", ok, err)
-		}
-	}
-
-	httpStub := &stubHTTP{code: http.StatusOK}
-	pub := &recOutbox{}
-	deliv := &memDelivery{
-		body:  jobBody(t),
-		onAck: assertPersistedAtAck(t, st, domain.StatusDead, dispatch.IntentDLQ, domain.QueueDLQ),
-	}
-
-	wkr := newWorker(t, st, httpStub, nil, pub, clk, "w1")
-	if err := wkr.Process(t.Context(), deliv); err != nil {
-		t.Fatalf("Process() err = %v", err)
-	}
-
-	if httpStub.n.Load() != 0 || !deliv.acked.Load() {
-		t.Fatalf("posts=%d acked=%v, want 0/true (AT-DELIV-01)", httpStub.n.Load(), deliv.acked.Load())
-	}
-
-	intents := pub.snapshot()
-	if len(intents) != 1 || intents[0].Kind != dispatch.IntentDLQ || intents[0].Queue != domain.QueueDLQ {
-		t.Fatalf("published = %+v, want DLQ intent", intents)
-	}
-}
-
-func TestProcessCrashRecoveryReusesOutboundKeyATIDEM07(t *testing.T) {
-	t.Parallel()
-
-	clk := newClock()
-	st := persistmem.New(clk.now, time.Millisecond)
-
-	mustInsert(t, st, 5)
-
-	httpRec := &recordKeyHTTP{}
-	first := &memDelivery{body: jobBody(t)}
-
-	w1 := worker.New(&failCommit{Store: st}, httpRec, &recOutbox{}, nil, nil, worker.Config{
-		Now:          clk.now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "w1",
 	})
-	err := w1.Process(t.Context(), first)
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-	if first.acked.Load() {
-		t.Fatalf("expected commit failure before ack, err=%v acked=%v", err, first.acked.Load())
-	}
-
-	clk.add(2 * time.Millisecond)
-
-	ok, err := st.RecoverExpiredLease(t.Context(), testJobID)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !ok {
-		t.Fatalf("RecoverExpiredLease ok=%v err=%v", ok, err)
-	}
-
-	second := &memDelivery{body: jobBody(t)}
-	w2 := newWorker(t, st, httpRec, nil, &recOutbox{}, clk, "w2")
-	if err = w2.Process(t.Context(), second); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !second.acked.Load() {
-		t.Fatalf("recovery Process() err=%v acked=%v", err, second.acked.Load())
-	}
-
-	wantKey := "hopper/" + testJobID + "/0/1"
-	keys := httpRec.snapshot()
-	if len(keys) != 2 || keys[0] != wantKey || keys[1] != wantKey {
-		t.Fatalf("outbound keys = %v, want [%s %s] (AT-IDEM-07)", keys, wantKey, wantKey)
-	}
 }
 
 func TestRunGhostAndMalformedDLQConfirmFailureNacksATDLQ01(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	st := newStore(clk)
-	mustInsert(t, st, 5)
+	synctest.Test(t, func(t *testing.T) {
+		clk := newClock()
+		st := newStore(clk)
+		mustInsert(t, st, 5)
 
-	ghostBody, err := broker.MarshalEnqueue("cccccccccccccccccccccccc")
-	if err != nil {
-		t.Fatal(err)
-	}
+		ghost := new(memDelivery{body: marshalJobBody(t, "cccccccccccccccccccccccc")})
+		malformed := new(memDelivery{body: []byte(`{"job_id":"bad"}`)})
+		healthy := new(memDelivery{body: jobBody(t)})
 
-	ghost := &memDelivery{body: ghostBody}
-	malformed := &memDelivery{body: []byte(`{"job_id":"bad"}`)}
-	healthy := &memDelivery{body: jobBody(t)}
+		src := new(chanSource{ch: make(chan worker.Delivery, 3)})
+		src.ch <- ghost
+		src.ch <- malformed
+		src.ch <- healthy
 
-	aux := &stubAux{err: broker.ErrNack}
-	src := &chanSource{ch: make(chan worker.Delivery, 3)}
-	src.ch <- ghost
-	src.ch <- malformed
-	src.ch <- healthy
+		wkr := newWorker(
+			t,
+			st,
+			new(stubHTTP{code: http.StatusOK}),
+			new(stubAux{err: broker.ErrNack}),
+			new(recOutbox{}),
+			clk,
+			"w1",
+		)
+		runUntilIdle(t, wkr, src)
 
-	wkr := newWorker(t, st, &stubHTTP{code: http.StatusOK}, aux, &recOutbox{}, clk, "w1")
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	done := make(chan error, 1)
-	go func() {
-		done <- wkr.Run(ctx, src)
-	}()
-
-	deadline := time.After(2 * time.Second)
-	for !healthy.acked.Load() {
-		select {
-		case <-deadline:
+		if !healthy.acked.Load() {
 			t.Fatalf("healthy delivery not acked; ghost nack=%v malformed nack=%v",
 				ghost.nacked.Load(), malformed.nacked.Load())
-		case <-time.After(5 * time.Millisecond):
 		}
-	}
 
-	cancel()
-	if err = <-done; err != nil {
-		t.Fatalf("Run() err = %v", err)
-	}
-
-	for name, d := range map[string]*memDelivery{"ghost": ghost, "malformed": malformed} {
-		if d.acked.Load() || !d.nacked.Load() || !d.requeue.Load() {
-			t.Fatalf("%s AT-DLQ-01 acked=%v nacked=%v requeue=%v, want false/true/true",
-				name, d.acked.Load(), d.nacked.Load(), d.requeue.Load())
+		for _, tc := range [...]struct {
+			deliv *memDelivery
+			name  string
+		}{
+			{name: "ghost", deliv: ghost},
+			{name: "malformed", deliv: malformed},
+		} {
+			if tc.deliv.acked.Load() || !tc.deliv.nacked.Load() || !tc.deliv.requeue.Load() {
+				t.Fatalf("%s AT-DLQ-01 acked=%v nacked=%v requeue=%v, want false/true/true",
+					tc.name, tc.deliv.acked.Load(), tc.deliv.nacked.Load(), tc.deliv.requeue.Load())
+			}
 		}
-	}
+	})
+}
+
+func TestRunReturnsErrorWhenNackFailsOrSourceFails(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil_worker", func(t *testing.T) {
+		t.Parallel()
+
+		var nilWorker *worker.Worker
+		if err := nilWorker.Run(t.Context(), new(seqSource{})); !errors.Is(err, worker.ErrUnconfigured) {
+			t.Fatalf("Run() err = %v, want %v", err, worker.ErrUnconfigured)
+		}
+	})
+
+	t.Run("nil_source", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newClock()
+		wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
+		if err := wkr.Run(t.Context(), nil); !errors.Is(err, worker.ErrUnconfigured) {
+			t.Fatalf("Run() err = %v, want %v", err, worker.ErrUnconfigured)
+		}
+	})
+
+	t.Run("nack_error", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newClock()
+		wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
+		nackErr := errors.New("nack channel closed")
+		bad := new(memDelivery{body: []byte(`bad`), nackErr: nackErr})
+
+		if err := wkr.Run(t.Context(), new(seqSource{items: []worker.Delivery{bad}})); !errors.Is(err, nackErr) {
+			t.Fatalf("Run() err = %v, want %v", err, nackErr)
+		}
+	})
+
+	t.Run("source_error", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newClock()
+		wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
+		srcErr := errors.New("deliveries closed")
+
+		if err := wkr.Run(t.Context(), new(seqSource{err: srcErr})); !errors.Is(err, srcErr) {
+			t.Fatalf("Run() err = %v, want %v", err, srcErr)
+		}
+	})
 }

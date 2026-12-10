@@ -220,7 +220,7 @@ func TestGoroutineLeakDiagnostics(t *testing.T) {
 func TestFrozenClockAndMapKeys(t *testing.T) {
 	t.Parallel()
 
-	start := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	start := testutil.BaseTime()
 	clk := testutil.NewFrozenClock(start)
 
 	if !clk.Now().Equal(start) {

@@ -39,7 +39,7 @@ x-infra-hardening: &infra-hardening
 services:
   mongo:
     <<: *infra-hardening
-    image: mongo:7.0.43@sha256:9854f7139445d766a9523571d6f047530c45547460ffcf8259eb2bf4264632ca
+    image: mongo:7.0.50@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
     user: "999:999"
     cap_drop:
       - ALL
@@ -65,7 +65,8 @@ services:
       HOPPER_MONGO_KEYFILE: ${HOPPER_MONGO_KEYFILE:?set HOPPER_MONGO_KEYFILE}
     volumes:
       - mongo_data:/data/db
-      - ./mongo-init.js:/docker-entrypoint-initdb.d/01-hopper-user.js:ro
+      - ./mongo-init.sh:/docker-entrypoint-initdb.d/01-hopper-user.sh:ro
+      - ./mongo-test.sh:/usr/local/bin/mongo-test.sh:ro
     networks:
       - backend
     mem_limit: 512m
@@ -73,11 +74,7 @@ services:
     pids_limit: 512
     stop_grace_period: 30s
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "mongosh --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"try { const h=db.hello(); if (!h.setName) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) } quit(h.isWritablePrimary ? 0 : 1) } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) }\"",
-        ]
+      test: ["CMD", "/usr/local/bin/mongo-test.sh"]
       interval: 10s
       timeout: 5s
       retries: 30
@@ -85,7 +82,7 @@ services:
 
   rabbitmq:
     <<: *infra-hardening
-    image: rabbitmq:4.0.7-management-alpine@sha256:011e8d48c9d4e9e0bc94d709e2b1b68fccf51de6680bcda302566dff0465764f
+    image: rabbitmq:4.0.9-management-alpine@sha256:f1991b7d1d191a1f98bcf1574917b7fd43758189383049fef398e79f0592a88c
     hostname: rabbitmq
     entrypoint:
       - /bin/sh
@@ -139,7 +136,7 @@ services:
       context: ..
       dockerfile: deploy/go.Dockerfile
       args:
-        GO_VERSION: "1.27.4"
+        GO_VERSION: "1.27.5"
     command: ["api"]
     mem_limit: 128m
     memswap_limit: 128m
@@ -178,7 +175,7 @@ services:
 
   nginx:
     <<: *infra-hardening
-    image: nginxinc/nginx-unprivileged:1.31.6-alpine@sha256:b54ac358b83fc6c965793fd271839b4ea4cdb6e99895bb19618cbc2ca152d972
+    image: nginxinc/nginx-unprivileged:1.31.7-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
     user: "101:101"
     depends_on:
       api:

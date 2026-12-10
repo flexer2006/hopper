@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	jsonv2 "encoding/json/v2"
+	"maps"
 	"os"
 	"regexp"
 	"slices"
@@ -194,7 +195,8 @@ func assertDLQExemplar(t *testing.T, variant map[string]any, body []byte) {
 	}
 
 	if len(exemplar) != len(required) {
-		t.Fatalf("exemplar keys %v, required %v", keysOfMap(exemplar), required)
+		keys := slices.Sorted(maps.Keys(exemplar))
+		t.Fatalf("exemplar keys %v, required %v", keys, required)
 	}
 
 	for _, key := range required {
@@ -216,31 +218,35 @@ func assertDLQExemplar(t *testing.T, variant map[string]any, body []byte) {
 func assertDLQValue(t *testing.T, key string, val any, schema map[string]any) {
 	t.Helper()
 
-	if c, ok := schema["const"]; ok && val != c {
+	if c, ok := schema["const"]; ok && !equalJSON(val, c) {
 		t.Fatalf("%s = %v, want const %v", key, val, c)
 	}
 
-	if enum, ok := schema["enum"].([]any); ok {
-		if !slices.Contains(enum, val) {
-			t.Fatalf("%s = %v, want one of %v", key, val, enum)
-		}
+	if enum, ok := schema["enum"].([]any); ok &&
+		!slices.ContainsFunc(enum, func(v any) bool {
+			return equalJSON(v, val)
+		}) {
+		t.Fatalf("%s = %v, want one of %v", key, val, enum)
 	}
 
 	if pattern, ok := schema["pattern"].(string); ok {
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			t.Fatal(err)
+		s, ok := val.(string)
+		if !ok {
+			t.Fatalf("%s = %v, want string matching %s", key, val, pattern)
 		}
 
-		s, sok := val.(string)
-		if !sok || !re.MatchString(s) {
+		matched, err := regexp.MatchString(pattern, s)
+		if err != nil {
+			t.Fatalf("invalid pattern %q: %v", pattern, err)
+		}
+		if !matched {
 			t.Fatalf("%s = %v does not match %s", key, val, pattern)
 		}
 	}
 
 	if floor, ok := schema["minimum"].(float64); ok {
-		n, nok := val.(float64)
-		if !nok || n < floor {
+		n, ok := val.(float64)
+		if !ok || n < floor {
 			t.Fatalf("%s = %v, want >= %v", key, val, floor)
 		}
 	}
@@ -278,12 +284,53 @@ func asStringMap(t *testing.T, v any) map[string]any {
 	return m
 }
 
-func keysOfMap(m map[string]any) []string {
-	out := make([]string, 0, len(m))
+func equalJSON(a, b any) bool {
+	switch a := a.(type) {
+	case nil:
+		return b == nil
 
-	for k := range m {
-		out = append(out, k)
+	case bool:
+		v, ok := b.(bool)
+		return ok && a == v
+
+	case float64:
+		v, ok := b.(float64)
+		return ok && a == v
+
+	case string:
+		v, ok := b.(string)
+		return ok && a == v
+
+	case []any:
+		v, ok := b.([]any)
+		if !ok || len(a) != len(v) {
+			return false
+		}
+
+		for i := range a {
+			if !equalJSON(a[i], v[i]) {
+				return false
+			}
+		}
+
+		return true
+
+	case map[string]any:
+		v, ok := b.(map[string]any)
+		if !ok || len(a) != len(v) {
+			return false
+		}
+
+		for key, value := range a {
+			other, ok := v[key]
+			if !ok || !equalJSON(value, other) {
+				return false
+			}
+		}
+
+		return true
+
+	default:
+		return false
 	}
-
-	return out
 }

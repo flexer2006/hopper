@@ -14,8 +14,8 @@ func TestMain(m *testing.M) { testutil.VerifyTestMain(m) }
 
 func TestRunModes(t *testing.T) {
 	for _, helpArg := range [...]string{"-h", "--help", "help"} {
-		if err := run([]string{helpArg}); err != nil {
-			t.Fatalf("run(%q) = %v, want nil", helpArg, err)
+		if err := preRun([]string{helpArg}); err != nil {
+			t.Fatalf("preRun(%q) = %v, want nil", helpArg, err)
 		}
 	}
 
@@ -27,16 +27,16 @@ func TestRunModes(t *testing.T) {
 		{"health", "unknown"},
 		{"health", "api", "extra"},
 	} {
-		if err := run(bad); !errors.Is(err, errInvalidMode) {
-			t.Fatalf("run(%v) = %v, want errInvalidMode", bad, err)
+		if err := preRun(bad); !errors.Is(err, errInvalidMode) {
+			t.Fatalf("preRun(%v) = %v, want errInvalidMode", bad, err)
 		}
 	}
 
 	t.Setenv("HOPPER_CONFIG_FILE", "")
 
 	for _, mode := range [...][]string{{"api"}, {"worker"}, {"health", "api"}, {"health", "worker"}} {
-		if err := run(mode); err == nil {
-			t.Fatalf("run(%v) = nil, want error", mode)
+		if err := preRun(mode); err == nil {
+			t.Fatalf("preRun(%v) = nil, want error", mode)
 		}
 	}
 }

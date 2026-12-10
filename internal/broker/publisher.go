@@ -150,11 +150,11 @@ func newReturningPublisher(publish publishFunc, timeout time.Duration) *Publishe
 		timeout = DefaultConfirmTimeout
 	}
 
-	return &Publisher{
+	return new(Publisher{
 		publish: publish,
 		timeout: timeout,
 		sem:     make(chan struct{}, 1),
-	}
+	})
 }
 
 func waitConfirmAndReturn(

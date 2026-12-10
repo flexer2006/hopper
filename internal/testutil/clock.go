@@ -10,6 +10,10 @@ type FrozenClock struct {
 	mu sync.Mutex
 }
 
+func BaseTime() time.Time {
+	return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
+}
+
 func NewFrozenClock(ts time.Time) *FrozenClock {
 	return new(FrozenClock{
 		ts: ts,

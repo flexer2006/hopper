@@ -20,16 +20,14 @@ type stubWaiter struct {
 }
 
 type blockingWaiter struct {
-	entered   chan struct{}
-	release   chan struct{}
-	enterOnce sync.Once
-	acked     bool
+	entered, release chan struct{}
+	enterOnce        sync.Once
+	acked            bool
 }
 
 type publishCall struct {
-	exchange string
-	key      string
-	msg      amqp.Publishing
+	exchange, key string
+	msg           amqp.Publishing
 }
 
 type confirmCall struct {

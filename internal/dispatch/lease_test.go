@@ -25,7 +25,7 @@ func TestTickLeasesExpiredRunningQueuedPending(t *testing.T) {
 		t.Fatalf("unexpired list = %v err=%v", ids, err)
 	}
 
-	clk.add(31 * time.Second)
+	clk.Add(31 * time.Second)
 
 	rel := newRelay(t, st, new(recPub))
 	err = rel.TickLeases(t.Context())

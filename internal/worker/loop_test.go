@@ -34,15 +34,6 @@ import (
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
-const (
-	testJobID        = "aaaaaaaaaaaaaaaaaaaaaaaa"
-	testHash         = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	testTarget       = "https://example.com/hook"
-	testKey          = "idem-1"
-	testLeaseTimeout = 30 * time.Second
-	maxErrorRunes    = 1024
-)
-
 type memDelivery struct {
 	ackErr, nackErr error
 	onAck           func()
@@ -100,6 +91,15 @@ type ackExpect struct {
 	queue      string
 	attempts   int
 }
+
+const (
+	testJobID        = "aaaaaaaaaaaaaaaaaaaaaaaa"
+	testHash         = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testTarget       = "https://example.com/hook"
+	testKey          = "idem-1"
+	testLeaseTimeout = 30 * time.Second
+	maxErrorRunes    = 1024
+)
 
 var (
 	_ deliver.HTTP            = (*stubHTTP)(nil)
@@ -175,7 +175,7 @@ func (r *recordKeyHTTP) snapshot() []string {
 	return slices.Clone(r.keys)
 }
 
-func (a *stubAux) record(marshal func() ([]byte, error)) error {
+func (a *stubAux) Record(marshal func() ([]byte, error)) error {
 	if a.err != nil {
 		return a.err
 	}
@@ -193,11 +193,11 @@ func (a *stubAux) record(marshal func() ([]byte, error)) error {
 }
 
 func (a *stubAux) PublishGhostDLQ(_ context.Context, jobID string) error {
-	return a.record(func() ([]byte, error) { return broker.MarshalGhostDLQ(jobID) })
+	return a.Record(func() ([]byte, error) { return broker.MarshalGhostDLQ(jobID) })
 }
 
 func (a *stubAux) PublishMalformedDLQ(_ context.Context, raw []byte) error {
-	return a.record(func() ([]byte, error) { return broker.MarshalMalformedDLQ(raw) })
+	return a.Record(func() ([]byte, error) { return broker.MarshalMalformedDLQ(raw) })
 }
 
 func (a *stubAux) snapshot() [][]byte {
@@ -677,7 +677,13 @@ func TestProcess408And429Retryable(t *testing.T) {
 		t.Run(http.StatusText(code), func(t *testing.T) {
 			t.Parallel()
 
-			st := runSingleProcess(t, 5, new(stubHTTP{code: code}), new(recOutbox{}), retryAckExpect("jobs.delay.1s", 1))
+			st := runSingleProcess(
+				t,
+				5,
+				new(stubHTTP{code: code}),
+				new(recOutbox{}),
+				retryAckExpect("jobs.delay.1s", 1),
+			)
 			if got := getJob(t, st); got.Status != domain.StatusQueued {
 				t.Fatalf("status = %s for %d, want %s", got.Status, code, domain.StatusQueued)
 			}
@@ -878,8 +884,21 @@ func TestProcessUnconfiguredReturnsErrUnconfigured(t *testing.T) {
 	t.Run("missing_parse_enqueue", func(t *testing.T) {
 		t.Parallel()
 
-		wkr := worker.New(newStore(newClock()), new(stubHTTP{code: http.StatusOK}), nil, new(stubAux{}), nil, worker.Config{})
-		if err := wkr.Process(t.Context(), new(memDelivery{body: jobBody(t)})); !errors.Is(err, worker.ErrUnconfigured) {
+		wkr := worker.New(
+			newStore(newClock()),
+			new(stubHTTP{code: http.StatusOK}),
+			nil,
+			new(stubAux{}),
+			nil,
+			worker.Config{},
+		)
+		if err := wkr.Process(
+			t.Context(),
+			new(memDelivery{body: jobBody(t)}),
+		); !errors.Is(
+			err,
+			worker.ErrUnconfigured,
+		) {
 			t.Fatalf("Process() err = %v, want %v", err, worker.ErrUnconfigured)
 		}
 	})
@@ -1284,7 +1303,15 @@ func TestRunGhostAndMalformedDLQConfirmFailureNacksATDLQ01(t *testing.T) {
 		src.ch <- malformed
 		src.ch <- healthy
 
-		wkr := newWorker(t, st, new(stubHTTP{code: http.StatusOK}), new(stubAux{err: broker.ErrNack}), new(recOutbox{}), clk, "w1")
+		wkr := newWorker(
+			t,
+			st,
+			new(stubHTTP{code: http.StatusOK}),
+			new(stubAux{err: broker.ErrNack}),
+			new(recOutbox{}),
+			clk,
+			"w1",
+		)
 		runUntilIdle(t, wkr, src)
 
 		if !healthy.acked.Load() {

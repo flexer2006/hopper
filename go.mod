@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/rabbitmq/amqp091-go v1.17.0
-	go.mongodb.org/mongo-driver/v2 v2.10.1
+	go.mongodb.org/mongo-driver/v2 v2.10.2
 	go.uber.org/config v1.4.1
 	go.uber.org/fx v1.24.0
 	go.uber.org/goleak v1.3.0

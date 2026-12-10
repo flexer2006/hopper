@@ -27,19 +27,17 @@ type AuxiliaryDLQ interface {
 type Worker struct {
 	aux     AuxiliaryDLQ
 	deliver *deliver.Service
-
-	parse  ParseFunc
-	log    *zap.Logger
-	budget time.Duration
+	parse   ParseFunc
+	log     *zap.Logger
+	budget  time.Duration
 }
 
 type Config struct {
-	Now            func() time.Time
-	ParseEnqueue   ParseFunc
-	WorkerID       string
-	AttemptBudget  time.Duration
-	OutcomeTimeout time.Duration
-	ConfirmTimeout time.Duration
+	Now                            func() time.Time
+	ParseEnqueue                   ParseFunc
+	WorkerID                       string
+	AttemptBudget                  time.Duration
+	OutcomeTimeout, ConfirmTimeout time.Duration
 }
 
 const defaultBudget = 25 * time.Second

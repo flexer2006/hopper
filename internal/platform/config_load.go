@@ -20,11 +20,10 @@ type envBinding[T any] struct {
 }
 
 type durationBinding struct {
-	target   *time.Duration
-	yamlRaw  string
-	yamlKey  string
-	env      string
-	fallback time.Duration
+	target           *time.Duration
+	yamlRaw, yamlKey string
+	env              string
+	fallback         time.Duration
 }
 
 type positiveIntBinding struct {

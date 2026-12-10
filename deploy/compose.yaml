@@ -65,7 +65,8 @@ services:
       HOPPER_MONGO_KEYFILE: ${HOPPER_MONGO_KEYFILE:?set HOPPER_MONGO_KEYFILE}
     volumes:
       - mongo_data:/data/db
-      - ./mongo-init.js:/docker-entrypoint-initdb.d/01-hopper-user.js:ro
+      - ./mongo-init.sh:/docker-entrypoint-initdb.d/01-hopper-user.sh:ro
+      - ./mongo-test.sh:/usr/local/bin/mongo-test.sh:ro
     networks:
       - backend
     mem_limit: 512m
@@ -73,11 +74,7 @@ services:
     pids_limit: 512
     stop_grace_period: 30s
     healthcheck:
-      test:
-        [
-          "CMD-SHELL",
-          "mongosh --quiet -u \"$$MONGO_INITDB_ROOT_USERNAME\" -p \"$$MONGO_INITDB_ROOT_PASSWORD\" --authenticationDatabase admin --eval \"try { const h=db.hello(); if (!h.setName) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) } quit(h.isWritablePrimary ? 0 : 1) } catch (e) { rs.initiate({_id:'rs0',members:[{_id:0,host:'mongo:27017'}]}); quit(1) }\"",
-        ]
+      test: ["CMD", "/usr/local/bin/mongo-test.sh"]
       interval: 10s
       timeout: 5s
       retries: 30

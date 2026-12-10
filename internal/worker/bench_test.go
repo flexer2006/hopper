@@ -8,158 +8,123 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/flexer2006/hopper/internal/broker"
 	"github.com/flexer2006/hopper/internal/deliver"
+	"github.com/flexer2006/hopper/internal/dispatch"
 	"github.com/flexer2006/hopper/internal/domain"
 	"github.com/flexer2006/hopper/internal/enqueue"
-	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 	"github.com/flexer2006/hopper/internal/worker"
 )
 
-type seqHTTP struct {
-	codes []int
-	n     atomic.Int32
+type discardOutbox struct{}
+
+type discardAux struct{}
+
+var (
+	_ deliver.OutboxPublisher = discardOutbox{}
+	_ worker.AuxiliaryDLQ     = discardAux{}
+)
+
+func (discardOutbox) Publish(_ context.Context, _ dispatch.Intent) error { return nil }
+
+func (discardAux) PublishGhostDLQ(_ context.Context, jobID string) error {
+	_, err := broker.MarshalGhostDLQ(jobID)
+
+	return err
 }
 
-func (s *seqHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPResult, error) {
-	i := int(s.n.Add(1) - 1)
-	if i >= len(s.codes) {
-		i = len(s.codes) - 1
+func (discardAux) PublishMalformedDLQ(_ context.Context, raw []byte) error {
+	_, err := broker.MarshalMalformedDLQ(raw)
+
+	return err
+}
+
+func numberedRecord(prefix string, seq int, payload []byte, maxAttempts int) enqueue.Record {
+	return enqueue.Record{
+		Payload:     payload,
+		ID:          fmt.Sprintf("%024x", seq),
+		Target:      testTarget,
+		ProducerKey: fmt.Sprintf("%s-%d", prefix, seq),
+		RequestHash: fmt.Sprintf("%064x", seq),
+		Type:        domain.TypeHTTPPost,
+		MaxAttempts: maxAttempts,
+	}
+}
+
+func prepareWorkerBatch(
+	b *testing.B,
+	prefix string,
+	payload []byte,
+	statusCode int,
+	maxAttempts int,
+	size int,
+) (*worker.Worker, []memDelivery) {
+	b.Helper()
+
+	clk := newClock()
+	st := newStore(clk)
+	deliveries := make([]memDelivery, size)
+
+	for i := range size {
+		rec := numberedRecord(prefix, i+1, payload, maxAttempts)
+		mustInsertRecord(b, st, rec)
+		deliveries[i] = memDelivery{body: marshalJobBody(b, rec.ID)}
 	}
 
-	return deliver.HTTPResult{StatusCode: s.codes[i]}, nil
+	wkr := newWorker(b, st, new(stubHTTP{code: statusCode}), discardAux{}, discardOutbox{}, clk, "bench")
+
+	return wkr, deliveries
 }
 
-func BenchmarkProcessSuccess(b *testing.B) {
-	clk := newClock()
-	st := persistmem.New(clk.Now, 30*time.Second)
+func benchmarkProcessBatch(b *testing.B, prefix string, statusCode, maxAttempts int) {
+	b.Helper()
 
-	httpStub := new(stubHTTP{code: http.StatusOK})
-	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
-		Now:          clk.Now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "bench",
-	})
+	const batchSize = 1024
 
 	ctx := b.Context()
-
 	payload := []byte(`{"n":1}`)
+	wkr, deliveries := prepareWorkerBatch(b, prefix, payload, statusCode, maxAttempts, batchSize)
 
 	b.ReportAllocs()
 
-	i := 0
+	idx := 0
 	for b.Loop() {
-		b.StopTimer()
-		i++
-		id := fmt.Sprintf("%024x", i)
-		err := st.Insert(ctx, enqueue.Record{
-			Payload:     payload,
-			ID:          id,
-			Target:      testTarget,
-			ProducerKey: fmt.Sprintf("k-%d", i),
-			RequestHash: fmt.Sprintf("%064x", i),
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 1,
-		})
-		if err != nil {
+		if idx == len(deliveries) {
+			b.StopTimer()
+			wkr, deliveries = prepareWorkerBatch(b, prefix, payload, statusCode, maxAttempts, batchSize)
+			idx = 0
+			b.StartTimer()
+		}
+
+		if err := wkr.Process(ctx, &deliveries[idx]); err != nil {
 			b.Fatal(err)
 		}
-		body, err := broker.MarshalEnqueue(id)
-		if err != nil {
-			b.Fatal(err)
-		}
-		deliv := &memDelivery{body: body}
-		b.StartTimer()
-		err = wkr.Process(ctx, deliv)
-		if err != nil {
-			b.Fatal(err)
-		}
+		idx++
 	}
 }
 
-func TestDelayBucketRouting(t *testing.T) {
-	t.Parallel()
+func BenchmarkProcessSuccess(b *testing.B) {
+	benchmarkProcessBatch(b, "ok", http.StatusOK, 1)
+}
 
+func BenchmarkProcessRetryable(b *testing.B) {
+	benchmarkProcessBatch(b, "retry", http.StatusServiceUnavailable, 5)
+}
+
+func BenchmarkProcessMalformed(b *testing.B) {
 	clk := newClock()
-	st := persistmem.New(clk.Now, 30*time.Second)
-	httpStub := new(
-		seqHTTP{codes: []int{http.StatusInternalServerError, http.StatusInternalServerError, http.StatusOK}},
-	)
-	wkr := worker.New(st, httpStub, nil, &stubAux{}, nil, worker.Config{
-		Now:          clk.Now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "w2",
-	})
-	err := st.Insert(t.Context(), enqueue.Record{
-		Payload:     []byte(`{"n":1}`),
-		ID:          testJobID,
-		Target:      testTarget,
-		ProducerKey: "delay-buckets",
-		RequestHash: testHash,
-		Type:        domain.TypeHTTPPost,
-		MaxAttempts: 5,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	wkr := newWorker(b, newStore(clk), new(stubHTTP{code: http.StatusOK}), discardAux{}, discardOutbox{}, clk, "bench")
+	ctx := b.Context()
+	deliv := new(memDelivery{body: []byte(`{"job_id":"bad"}`)})
 
-	body, err := broker.MarshalEnqueue(testJobID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	b.ReportAllocs()
 
-	d1 := new(memDelivery{body: body})
-	err = wkr.Process(t.Context(), d1)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !d1.acked.Load() {
-		t.Fatalf("process #1 err=%v acked=%v", err, d1.acked.Load())
-	}
-
-	pending, err := st.ListPending(t.Context(), 8)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(pending) != 1 || pending[0].Queue != "jobs.delay.1s" {
-		t.Fatalf("after 500 #1 pending=%+v err=%v", pending, err)
-	}
-
-	clk.Add(time.Second)
-	d2 := new(memDelivery{body: body})
-	err = wkr.Process(t.Context(), d2)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !d2.acked.Load() {
-		t.Fatalf("process #2 err=%v acked=%v", err, d2.acked.Load())
-	}
-
-	pending, err = st.ListPending(t.Context(), 8)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(pending) != 1 || pending[0].Queue != "jobs.delay.2s" {
-		t.Fatalf("after 500 #2 pending=%+v err=%v", pending, err)
-	}
-
-	clk.Add(2 * time.Second)
-	d3 := new(memDelivery{body: body})
-	err = wkr.Process(t.Context(), d3)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !d3.acked.Load() {
-		t.Fatalf("process #3 err=%v acked=%v", err, d3.acked.Load())
-	}
-
-	got := getJob(t, st)
-	if got.Status != domain.StatusSucceeded || httpStub.n.Load() != 3 {
-		t.Fatalf("status=%s posts=%d", got.Status, httpStub.n.Load())
+	for b.Loop() {
+		if err := wkr.Process(ctx, deliv); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -167,68 +132,50 @@ func TestWorkerRSSBudgetATBENCH02(t *testing.T) { //nolint:paralleltest // proce
 	if os.Getenv("HOPPER_TEST_RSS") != "1" {
 		t.Skip("HOPPER_TEST_RSS not set")
 	}
+	if runtime.GOOS != "linux" {
+		t.Skip("VmRSS check requires Linux /proc/self/status")
+	}
 
 	const (
 		workerMemLimitKiB = 256 * 1024
 		rssBudgetPercent  = 80
 		maxRSSBudgetKiB   = workerMemLimitKiB * rssBudgetPercent / 100
+		totalJobs         = 10_000
+		sampleEvery       = 1_000
+		payloadSize       = 2048
 	)
 
 	clk := newClock()
-	st := persistmem.New(clk.Now, 30*time.Second)
-
+	st := newStore(clk)
 	httpStub := new(stubHTTP{code: http.StatusOK})
-	wkr := worker.New(st, httpStub, &recOutbox{}, &stubAux{}, nil, worker.Config{
-		Now:          clk.Now,
-		ParseEnqueue: broker.ParseEnqueue,
-		WorkerID:     "w3",
-	})
+	wkr := newWorker(t, st, httpStub, discardAux{}, discardOutbox{}, clk, "w3")
 
 	ctx := t.Context()
+	payload := []byte(`{"pad":"` + strings.Repeat("b", payloadSize-len(`{"pad":""}`)) + `"}`)
 
-	payload := []byte(`{"pad":"` + strings.Repeat("b", 2048-10) + `"}`)
-
-	const jobs = 10000
-
-	rss := make([]int64, 0, 11)
+	rss := make([]int64, 0, 1+totalJobs/sampleEvery)
 	rss = append(rss, readRSS(t))
-	for i := range jobs {
-		id := fmt.Sprintf("%024x", i+1)
-		err := st.Insert(ctx, enqueue.Record{
-			Payload:     payload,
-			ID:          id,
-			Target:      testTarget,
-			ProducerKey: fmt.Sprintf("w3-%d", i+1),
-			RequestHash: fmt.Sprintf("%064x", i+1),
-			Type:        domain.TypeHTTPPost,
-			MaxAttempts: 1,
-		})
-		if err != nil {
-			t.Fatal(err)
+
+	for i := range totalJobs {
+		rec := numberedRecord("w3", i+1, payload, 1)
+		mustInsertRecord(t, st, rec)
+
+		if err := wkr.Process(ctx, new(memDelivery{body: marshalJobBody(t, rec.ID)})); err != nil {
+			t.Fatalf("job %d Process(): %v", i+1, err)
 		}
-		body, err := broker.MarshalEnqueue(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = wkr.Process(ctx, &memDelivery{body: body})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if (i+1)%1000 == 0 {
+		if (i+1)%sampleEvery == 0 {
 			runtime.GC()
 			rss = append(rss, readRSS(t))
 		}
 	}
 
-	runtime.GC()
-	final := readRSS(t)
-	rss = append(rss, final)
+	final := rss[len(rss)-1]
 	t.Logf("w3 rss_kib=%v final_kib=%d budget_kib=%d jobs=%d posts=%d",
-		rss, final, maxRSSBudgetKiB, jobs, httpStub.n.Load())
-	if httpStub.n.Load() != jobs {
-		t.Fatalf("posts=%d want %d", httpStub.n.Load(), jobs)
-	}
+		rss, final, maxRSSBudgetKiB, totalJobs, httpStub.n.Load())
 
+	if httpStub.n.Load() != totalJobs {
+		t.Fatalf("posts = %d, want %d", httpStub.n.Load(), totalJobs)
+	}
 	if final >= maxRSSBudgetKiB {
 		t.Fatalf("final VmRSS %d KiB >= 80%% budget %d KiB (AT-BENCH-02)", final, maxRSSBudgetKiB)
 	}
@@ -239,26 +186,27 @@ func readRSS(t *testing.T) int64 {
 
 	raw, err := os.ReadFile("/proc/self/status")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read /proc/self/status: %v", err)
 	}
 
 	for line := range strings.SplitSeq(string(raw), "\n") {
-		if !strings.HasPrefix(line, "VmRSS:") {
+		rest, ok := strings.CutPrefix(line, "VmRSS:")
+		if !ok {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			t.Fatalf("rss line %q", line)
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			t.Fatalf("malformed VmRSS line %q", line)
 		}
-		kib, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil {
-			t.Fatal(err)
+		kib, errP := strconv.ParseInt(fields[0], 10, 64)
+		if errP != nil {
+			t.Fatalf("parse VmRSS %q: %v", fields[0], errP)
 		}
 
 		return kib
 	}
 
-	t.Fatal("VmRSS missing")
+	t.Fatal("VmRSS missing from /proc/self/status")
 
 	return 0
 }

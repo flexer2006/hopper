@@ -12,7 +12,17 @@ Delivery is at-least-once. If the worker dies after a 2xx from the target and be
 
 ## Run
 
-Copy [`deploy/hopper.example.yaml`](deploy/hopper.example.yaml) to gitignored `deploy/hopper.yaml`. Set `api_token` (at least 32 bytes) and matching MongoDB/AMQP credentials. [`deploy/rabbitmq-definitions.example.json`](deploy/rabbitmq-definitions.example.json) templates the broker user (`hopper` without `management` tags or `guest`). Supply the Compose bootstrap credentials via environment variables (`HOPPER_MONGO_ROOT_PASSWORD`, `HOPPER_MONGO_PASSWORD`, `HOPPER_MONGO_KEYFILE`, `HOPPER_AMQP_PASSWORD`):
+Copy [`deploy/hopper.example.yaml`](deploy/hopper.example.yaml) to gitignored `deploy/hopper.yaml`. [`deploy/rabbitmq-definitions.example.json`](deploy/rabbitmq-definitions.example.json) templates the broker user (`hopper` without `management` tags or `guest`).
+
+The Compose stack runs MongoDB 9.0, RabbitMQ 4.4, `api`, `worker`, and `nginx`, reading credentials from Docker Compose secret files in `deploy/secrets/` (`./secrets/hopper_*` relative to [`deploy/compose.yaml`](deploy/compose.yaml)):
+
+- `./secrets/hopper_api_token` (at least 32 bytes; mounted via `HOPPER_API_TOKEN_FILE`)
+- `./secrets/hopper_mongo_uri` (`HOPPER_MONGO_URI_FILE`)
+- `./secrets/hopper_amqp_uri` (`HOPPER_AMQP_URI_FILE`)
+- `./secrets/hopper_mongo_root_password` (`MONGO_INITDB_ROOT_PASSWORD_FILE`)
+- `./secrets/hopper_mongo_password` (`HOPPER_MONGO_PASSWORD_FILE`)
+- `./secrets/hopper_mongo_keyfile`
+- `./secrets/hopper_amqp_password`
 
 ```bash
 docker compose -f deploy/compose.yaml up -d
@@ -22,15 +32,31 @@ Listen address: `http://127.0.0.1:8080` (nginx in front of the API). `GET /healt
 
 ### Host process
 
-`HOPPER_CONFIG_FILE` is required. The example YAML uses Compose hostnames `mongo` and `rabbitmq`. For local execution against a MongoDB replica set and RabbitMQ, point `deploy/hopper.yaml` to the reachable MongoDB and AMQP endpoints:
+`HOPPER_CONFIG_FILE` is required. The example YAML uses Compose hostnames `mongo` and `rabbitmq`. For local execution against a MongoDB 9.0 replica set and RabbitMQ 4.4, point `deploy/hopper.yaml` to the reachable endpoints and pass secrets via `*_FILE` environment variables (`HOPPER_API_TOKEN_FILE`, `HOPPER_MONGO_URI_FILE`, `HOPPER_AMQP_URI_FILE`):
 
 ```bash
 go build -o hopper ./cmd/hopper
-HOPPER_CONFIG_FILE=deploy/hopper.yaml ./hopper api
-HOPPER_CONFIG_FILE=deploy/hopper.yaml ./hopper worker
+HOPPER_CONFIG_FILE=deploy/hopper.yaml \
+  HOPPER_API_TOKEN_FILE=deploy/secrets/hopper_api_token \
+  HOPPER_MONGO_URI_FILE=deploy/secrets/hopper_mongo_uri \
+  HOPPER_AMQP_URI_FILE=deploy/secrets/hopper_amqp_uri \
+  ./hopper api
+HOPPER_CONFIG_FILE=deploy/hopper.yaml \
+  HOPPER_API_TOKEN_FILE=deploy/secrets/hopper_api_token \
+  HOPPER_MONGO_URI_FILE=deploy/secrets/hopper_mongo_uri \
+  HOPPER_AMQP_URI_FILE=deploy/secrets/hopper_amqp_uri \
+  ./hopper worker
 ```
 
-Any `HOPPER_*` environment variable overrides the corresponding key from `HOPPER_CONFIG_FILE` (for example `HOPPER_API_TOKEN`, `HOPPER_HTTP_ADDR`, `HOPPER_MONGO_URI`, `HOPPER_AMQP_URI`).
+Any `HOPPER_*` or `HOPPER_*_FILE` environment variable overrides the corresponding key from `HOPPER_CONFIG_FILE`.
+
+### Checks
+
+Run the local quality gate (`deps:check`, `fmt:check`, `vet`, `lint`, `deadcode`, `vuln`, `test`):
+
+```bash
+task check
+```
 
 ## HTTP API
 

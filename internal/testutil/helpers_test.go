@@ -193,6 +193,9 @@ func TestGoroutineLeakDiagnostics(t *testing.T) {
 
 	go leakUnreachableGoroutine()
 
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+
 	for range 20 {
 		runtime.Gosched()
 		runtime.GC()
@@ -206,7 +209,11 @@ func TestGoroutineLeakDiagnostics(t *testing.T) {
 			return
 		}
 
-		time.Sleep(time.Millisecond)
+		select {
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		case <-ticker.C:
+		}
 	}
 
 	after, err := testutil.DetectLeakedGoroutines()

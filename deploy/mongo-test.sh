@@ -1,9 +1,15 @@
 #!/bin/sh
 set -eu
 
+root_pw=${MONGO_INITDB_ROOT_PASSWORD:-}
+if [ -z "$root_pw" ] && [ -n "${MONGO_INITDB_ROOT_PASSWORD_FILE:-}" ] && [ -f "$MONGO_INITDB_ROOT_PASSWORD_FILE" ]; then
+  root_pw=$(tr -d '\r\n' < "$MONGO_INITDB_ROOT_PASSWORD_FILE")
+fi
+: "${root_pw:?set MONGO_INITDB_ROOT_PASSWORD or MONGO_INITDB_ROOT_PASSWORD_FILE}"
+
 exec mongosh --quiet \
   -u "${MONGO_INITDB_ROOT_USERNAME:?set MONGO_INITDB_ROOT_USERNAME}" \
-  -p "${MONGO_INITDB_ROOT_PASSWORD:?set MONGO_INITDB_ROOT_PASSWORD}" \
+  -p "$root_pw" \
   --authenticationDatabase admin \
   --eval '
 try {

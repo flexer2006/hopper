@@ -352,6 +352,9 @@ func waitJobStatus(t *testing.T, h http.Handler, id, want string) map[string]any
 	t.Helper()
 
 	deadline := time.Now().Add(15 * time.Second)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
 	for time.Now().Before(deadline) {
 		res := doHandlerReq(t, h, http.MethodGet, "/v1/jobs/"+id, "", nil)
 		if res.status == http.StatusOK {
@@ -361,7 +364,11 @@ func waitJobStatus(t *testing.T, h http.Handler, id, want string) map[string]any
 			}
 		}
 
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		case <-ticker.C:
+		}
 	}
 
 	res := doHandlerReq(t, h, http.MethodGet, "/v1/jobs/"+id, "", nil)

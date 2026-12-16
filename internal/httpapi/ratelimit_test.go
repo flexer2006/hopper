@@ -13,7 +13,7 @@ import (
 func TestLimiterEvictsAtCap(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	if httpapi.LimiterCapAllows(clk.Now) != 2 {
 		t.Fatal("cap did not stay bounded")
 	}
@@ -22,7 +22,7 @@ func TestLimiterEvictsAtCap(t *testing.T) {
 func TestLimiterIdleTTL(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	n := httpapi.LimiterIdleEvicts(clk.Now, clk.Add)
 	if n != 1 {
 		t.Fatalf("idle evict size = %d", n)
@@ -32,7 +32,7 @@ func TestLimiterIdleTTL(t *testing.T) {
 func TestLimiterLRUEvictionOrder(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	got := httpapi.LimiterLRUEvicts(clk.Now)
 	if !got.HasA || got.HasB || !got.HasC {
 		t.Fatalf("LRU eviction order wrong: %+v, want A=true B=false C=true", got)

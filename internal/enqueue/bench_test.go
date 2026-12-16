@@ -13,7 +13,7 @@ import (
 
 func BenchmarkEnqueueMemory(b *testing.B) {
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
 

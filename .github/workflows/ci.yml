@@ -39,7 +39,7 @@ jobs:
         run: go mod verify
 
       - name: fmt-check
-        run: test -z "$(gofmt -l .)"
+        run: test -z "$(gofmt -s -l .)"
 
       - name: vet
         run: |
@@ -53,11 +53,11 @@ jobs:
           args: --timeout=5m
 
       - name: arch-lint
-        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.2 check
 
       - name: deadcode
         run: |
-          out="$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 ./... | grep -v '^internal/testutil/' || true)"
+          out="$(go run golang.org/x/tools/cmd/deadcode@v0.54.0 ./... | grep -v '^internal/testutil/' || true)"
           if [ -n "$out" ]; then
             echo "$out"
             exit 1
@@ -137,7 +137,7 @@ jobs:
 
       - name: govulncheck
         continue-on-error: ${{ github.event_name != 'pull_request' && github.ref != 'refs/heads/main' }}
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: docker-build
         run: docker build -f deploy/go.Dockerfile .
@@ -148,7 +148,7 @@ jobs:
     timeout-minutes: 20
     services:
       rabbitmq:
-        image: rabbitmq:4.0.9-management-alpine@sha256:f1991b7d1d191a1f98bcf1574917b7fd43758189383049fef398e79f0592a88c
+        image: rabbitmq:4.4-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
         env:
           RABBITMQ_DEFAULT_USER: hopper
           RABBITMQ_DEFAULT_PASS: ci_hopper_amqp_pass
@@ -177,7 +177,7 @@ jobs:
           set -Eeuo pipefail
 
           docker run -d --name hopper-ci-mongo -p 27017:27017 \
-            mongo:7.0.50@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f \
+            mongo:9.0.4@sha256:0a914fea59146911ea5109112e93a7a2013d8f5c606aae12d86ad3c17b9df4ff \
             mongod --replSet rs0 --bind_ip_all
 
           for i in $(seq 1 60); do
@@ -216,7 +216,7 @@ jobs:
               docker logs hopper-ci-mongo 2>/dev/null || true
               echo "::endgroup::"
               echo "::group::RabbitMQ log"
-              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.0.9-management-alpine')" 2>/dev/null || true
+              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.4-management-alpine')" 2>/dev/null || true
               echo "::endgroup::"
             fi
             kill "${API_PID:-}" "${WORKER_PID:-}" 2>/dev/null || true
@@ -225,9 +225,6 @@ jobs:
           trap cleanup EXIT
 
           cat > deploy/hopper.yaml <<'YAML'
-          api_token: "ci_ephemeral_token_0123456789abcdef012345"
-          mongo_uri: "mongodb://127.0.0.1:27017/hopper?replicaSet=rs0&directConnection=true"
-          amqp_uri: "amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/"
           http_addr: ":8080"
           mongo_database: "hopper"
           mongo_jobs_collection: "jobs"
@@ -235,7 +232,14 @@ jobs:
           rate_limit_burst: 10000
           YAML
 
+          printf '%s\n' "ci_ephemeral_token_0123456789abcdef012345" > /tmp/hopper_api_token
+          printf '%s\n' "mongodb://127.0.0.1:27017/hopper?replicaSet=rs0&directConnection=true" > /tmp/hopper_mongo_uri
+          printf '%s\n' "amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/" > /tmp/hopper_amqp_uri
+
           export HOPPER_CONFIG_FILE=deploy/hopper.yaml
+          export HOPPER_API_TOKEN_FILE=/tmp/hopper_api_token
+          export HOPPER_MONGO_URI_FILE=/tmp/hopper_mongo_uri
+          export HOPPER_AMQP_URI_FILE=/tmp/hopper_amqp_uri
 
           go build -o /tmp/hopper-ci ./cmd/hopper
           /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &

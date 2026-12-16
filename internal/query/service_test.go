@@ -20,7 +20,7 @@ func TestQueryGetAndListDead(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	svc := query.NewService(st)
 

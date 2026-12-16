@@ -383,7 +383,27 @@ func TestLoadRejectsZeroJSONDepthEnv(t *testing.T) {
 }
 
 func TestLoadFileAcceptsHopperExampleYAML(t *testing.T) {
-	t.Parallel()
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "api_token")
+	mongoFile := filepath.Join(dir, "mongo_uri")
+	amqpFile := filepath.Join(dir, "amqp_uri")
+
+	if err := os.WriteFile(tokenFile, []byte(testutil.ValidToken()+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(mongoFile, []byte("mongodb://mongo:27017/?replicaSet=rs0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	amqpURI := fmt.Sprintf("amqp://hopper:%s@rabbitmq:5672/\n", "example-value")
+	if err := os.WriteFile(amqpFile, []byte(amqpURI), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(platform.APITokenFileEnv, tokenFile)
+	t.Setenv(platform.MongoURIFileEnv, mongoFile)
+	t.Setenv(platform.AMQPURIFileEnv, amqpFile)
 
 	root := testutil.ModuleRoot(t)
 	cfg, err := platform.LoadFile(filepath.Join(root, "deploy", "hopper.example.yaml"))
@@ -628,5 +648,109 @@ func TestConfigSanitizedURIs(t *testing.T) {
 
 	if got := invalidCfg.SanitizedAMQPURI(); got != "[INVALID_URL]" {
 		t.Fatalf("invalid SanitizedAMQPURI() = %q, want [INVALID_URL]", got)
+	}
+}
+
+func TestLoadSecretFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "hopper.yaml")
+	if err := os.WriteFile(cfgPath, []byte("http_addr: \":8080\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(dir, "api_token")
+	mongoFile := filepath.Join(dir, "mongo_uri")
+	amqpFile := filepath.Join(dir, "amqp_uri")
+
+	wantToken := testutil.ValidToken()
+	wantMongo := fmt.Sprintf("mongodb://hopper:%s@mongo:27017/?replicaSet=rs0", "example-value")
+	wantAMQP := fmt.Sprintf("amqp://hopper:%s@rabbitmq:5672/", "example-value")
+
+	if err := os.WriteFile(tokenFile, []byte("  "+wantToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(mongoFile, []byte(wantMongo+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(amqpFile, []byte("\t"+wantAMQP+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(platform.ConfigFileEnv, cfgPath)
+	t.Setenv(platform.APITokenFileEnv, tokenFile)
+	t.Setenv(platform.MongoURIFileEnv, mongoFile)
+	t.Setenv(platform.AMQPURIFileEnv, amqpFile)
+
+	cfg, err := platform.Load()
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+
+	if cfg.APIToken != wantToken {
+		t.Fatalf("APIToken = %q, want %q", cfg.APIToken, wantToken)
+	}
+
+	if cfg.MongoURI != wantMongo {
+		t.Fatalf("MongoURI = %q, want %q", cfg.MongoURI, wantMongo)
+	}
+
+	if cfg.AMQPURI != wantAMQP {
+		t.Fatalf("AMQPURI = %q, want %q", cfg.AMQPURI, wantAMQP)
+	}
+}
+
+func TestLoadSecretFileErrors(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "hopper.yaml")
+	if err := os.WriteFile(cfgPath, []byte("http_addr: \":8080\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tokenFile := filepath.Join(dir, "api_token")
+	if err := os.WriteFile(tokenFile, []byte(testutil.ValidToken()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(platform.ConfigFileEnv, cfgPath)
+	t.Setenv(platform.APITokenFileEnv, filepath.Join(dir, "missing"))
+
+	if _, err := platform.Load(); !errors.Is(err, platform.ErrConfig) {
+		t.Fatalf("Load(missing token file) err = %v, want ErrConfig", err)
+	}
+
+	t.Setenv(platform.APITokenFileEnv, dir)
+
+	if _, err := platform.Load(); !errors.Is(err, platform.ErrConfig) {
+		t.Fatalf("Load(dir as token file) err = %v, want ErrConfig", err)
+	}
+
+	t.Setenv(platform.APITokenFileEnv, tokenFile)
+	t.Setenv(platform.MongoURIFileEnv, filepath.Join(dir, "missing_mongo"))
+
+	if _, err := platform.Load(); !errors.Is(err, platform.ErrConfig) {
+		t.Fatalf("Load(missing mongo file) err = %v, want ErrConfig", err)
+	}
+}
+
+func TestLoadEnvOverridesSecretFile(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "hopper.yaml")
+	if err := os.WriteFile(cfgPath, []byte("http_addr: \":8080\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(platform.ConfigFileEnv, cfgPath)
+	t.Setenv(platform.APITokenFileEnv, filepath.Join(dir, "missing_ignored"))
+	t.Setenv(platform.APITokenEnv, testutil.ValidToken())
+
+	cfg, err := platform.Load()
+	if err != nil {
+		t.Fatalf("Load() err = %v", err)
+	}
+
+	if cfg.APIToken != testutil.ValidToken() {
+		t.Fatalf("APIToken = %q, want %q", cfg.APIToken, testutil.ValidToken())
 	}
 }

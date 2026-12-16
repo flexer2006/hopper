@@ -1,7 +1,3 @@
-api_token: "Lab~ApiToken!Demo_k9mN3pQ7rT2wX8yA"
-mongo_uri: "mongodb://mongo:27017/?replicaSet=rs0"
-amqp_uri: "amqp://hopper:H0p~Xr9qW4!mL2vB8nC6-pT3kQ7@rabbitmq:5672/"
-
 http_addr: ":9999"
 api_shutdown_timeout: "10s"
 worker_shutdown_timeout: "30s"

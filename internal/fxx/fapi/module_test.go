@@ -113,7 +113,7 @@ func TestNewAppRelayLifecycle(t *testing.T) {
 	t.Setenv(platform.HTTPAddrEnv, "127.0.0.1:0")
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 
 	err := testutil.StartStop(t.Context(), newTestAPIApp(st))
@@ -127,7 +127,7 @@ func TestNewAppStartStopCycles(t *testing.T) {
 	t.Setenv(platform.HTTPAddrEnv, "127.0.0.1:0")
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 
 	app := newTestAPIApp(st)
@@ -172,7 +172,7 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 	t.Setenv(platform.APIShutdownTimeoutEnv, "3s")
 
 	base := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	st := &blockingEnqueueStore{
 		Store:   base,
@@ -198,6 +198,9 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	deadline := time.Now().Add(3 * time.Second)
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
 	for time.Now().Before(deadline) {
 		req, reqErr := http.NewRequestWithContext(
 			t.Context(),
@@ -218,7 +221,11 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 			break
 		}
 
-		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-t.Context().Done():
+			t.Fatal(t.Context().Err())
+		case <-ticker.C:
+		}
 	}
 
 	type httpRes struct {
@@ -272,12 +279,14 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 	<-st.entered
 
 	procCancel()
-	time.Sleep(30 * time.Millisecond)
+
+	shutdownProbe := time.NewTimer(30 * time.Millisecond)
+	defer shutdownProbe.Stop()
 
 	select {
 	case err := <-procDone:
 		t.Fatalf("process exited before in-flight HTTP completed: %v", err)
-	default:
+	case <-shutdownProbe.C:
 	}
 
 	close(st.release)

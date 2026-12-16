@@ -1,14 +1,13 @@
-openapi: 3.2.1
+openapi: 3.0.3
 info:
   title: Hopper API
   version: 0.2.0
   description: Outbound HTTP job delivery. POST /v1/jobs needs Idempotency-Key; 202 after confirm, 503 if confirm fails.
   license:
     name: MIT
-    identifier: MIT
 servers:
-  - url: http://localhost:8080
-    description: Local lab
+  - url: https://api.hopper.example.com
+    description: Production API server
 security:
   - bearerAuth: []
 tags:
@@ -281,8 +280,7 @@ components:
           type: string
           format: uri
           maxLength: 2048
-          examples:
-            - https://example.invalid/webhook
+          example: https://example.invalid/webhook
         payload:
           type: object
           additionalProperties: true
@@ -432,14 +430,7 @@ components:
         error:
           type: string
           maxLength: 1024
-      allOf:
-        - if:
-            properties:
-              outcome:
-                const: failure
-            required: [outcome]
-          then:
-            required: [failure_class, error]
+          description: Present when outcome is failure
     ReplayEvent:
       type: object
       additionalProperties: false

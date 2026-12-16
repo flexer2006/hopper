@@ -39,7 +39,7 @@ x-infra-hardening: &infra-hardening
 services:
   mongo:
     <<: *infra-hardening
-    image: mongo:7.0.50@sha256:9cd8fe3671ece58fce719a18daf16aab516a971f5f5ba59bed330ae10778c20f
+    image: mongo:9.0.4@sha256:0a914fea59146911ea5109112e93a7a2013d8f5c606aae12d86ad3c17b9df4ff
     user: "999:999"
     cap_drop:
       - ALL
@@ -49,7 +49,9 @@ services:
       - /bin/sh
       - -ec
       - |
-        if [ -f /etc/mongo/keyfile ]; then
+        if [ -f /run/secrets/hopper_mongo_keyfile ]; then
+          cp /run/secrets/hopper_mongo_keyfile /tmp/mongo-keyfile
+        elif [ -f /etc/mongo/keyfile ]; then
           cp /etc/mongo/keyfile /tmp/mongo-keyfile
         else
           printf '%s\n' "$${HOPPER_MONGO_KEYFILE:?set HOPPER_MONGO_KEYFILE}" > /tmp/mongo-keyfile
@@ -58,11 +60,14 @@ services:
         exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --auth --keyFile /tmp/mongo-keyfile
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${HOPPER_MONGO_ROOT_USER:-hopper_admin}
-      MONGO_INITDB_ROOT_PASSWORD: ${HOPPER_MONGO_ROOT_PASSWORD:?set HOPPER_MONGO_ROOT_PASSWORD}
+      MONGO_INITDB_ROOT_PASSWORD_FILE: /run/secrets/hopper_mongo_root_password
       HOPPER_MONGO_DB: ${HOPPER_MONGO_DB:-hopper}
       HOPPER_MONGO_USER: ${HOPPER_MONGO_USER:-hopper}
-      HOPPER_MONGO_PASSWORD: ${HOPPER_MONGO_PASSWORD:?set HOPPER_MONGO_PASSWORD}
-      HOPPER_MONGO_KEYFILE: ${HOPPER_MONGO_KEYFILE:?set HOPPER_MONGO_KEYFILE}
+      HOPPER_MONGO_PASSWORD_FILE: /run/secrets/hopper_mongo_password
+    secrets:
+      - hopper_mongo_root_password
+      - hopper_mongo_password
+      - hopper_mongo_keyfile
     volumes:
       - mongo_data:/data/db
       - ./mongo-init.sh:/docker-entrypoint-initdb.d/01-hopper-user.sh:ro
@@ -82,7 +87,7 @@ services:
 
   rabbitmq:
     <<: *infra-hardening
-    image: rabbitmq:4.0.9-management-alpine@sha256:f1991b7d1d191a1f98bcf1574917b7fd43758189383049fef398e79f0592a88c
+    image: rabbitmq:4.4-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
     hostname: rabbitmq
     entrypoint:
       - /bin/sh
@@ -91,6 +96,9 @@ services:
         if [ -f /etc/rabbitmq/definitions.json ]; then
           cp /etc/rabbitmq/definitions.json /tmp/rabbitmq-definitions.json
         else
+          if [ -f /run/secrets/hopper_amqp_password ]; then
+            HOPPER_AMQP_PASSWORD="$$(tr -d '\r\n' < /run/secrets/hopper_amqp_password)"
+          fi
           : "$${HOPPER_AMQP_PASSWORD:?set HOPPER_AMQP_PASSWORD}"
           PW_ESC="$$(printf '%s' "$$HOPPER_AMQP_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g')"
           export_pw="$$PW_ESC" awk '
@@ -107,8 +115,8 @@ services:
         chown rabbitmq:rabbitmq /tmp/rabbitmq-definitions.json
         chmod 0600 /tmp/rabbitmq-definitions.json
         exec docker-entrypoint.sh rabbitmq-server
-    environment:
-      HOPPER_AMQP_PASSWORD: ${HOPPER_AMQP_PASSWORD:?set HOPPER_AMQP_PASSWORD}
+    secrets:
+      - hopper_amqp_password
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
       - ./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
@@ -142,7 +150,14 @@ services:
     memswap_limit: 128m
     environment:
       HOPPER_CONFIG_FILE: /etc/hopper/hopper.yaml
+      HOPPER_API_TOKEN_FILE: /run/secrets/hopper_api_token
+      HOPPER_MONGO_URI_FILE: /run/secrets/hopper_mongo_uri
+      HOPPER_AMQP_URI_FILE: /run/secrets/hopper_amqp_uri
       GOMEMLIMIT: 100MiB
+    secrets:
+      - hopper_api_token
+      - hopper_mongo_uri
+      - hopper_amqp_uri
     stop_grace_period: 15s
     healthcheck:
       test: ["CMD", "/hopper", "health", "api"]
@@ -161,7 +176,14 @@ services:
     memswap_limit: 256m
     environment:
       HOPPER_CONFIG_FILE: /etc/hopper/hopper.yaml
+      HOPPER_API_TOKEN_FILE: /run/secrets/hopper_api_token
+      HOPPER_MONGO_URI_FILE: /run/secrets/hopper_mongo_uri
+      HOPPER_AMQP_URI_FILE: /run/secrets/hopper_amqp_uri
       GOMEMLIMIT: 205MiB
+    secrets:
+      - hopper_api_token
+      - hopper_mongo_uri
+      - hopper_amqp_uri
     stop_grace_period: 35s
     healthcheck:
       test: ["CMD", "/hopper", "health", "worker"]
@@ -220,3 +242,19 @@ networks:
 volumes:
   mongo_data:
   rabbitmq_data:
+
+secrets:
+  hopper_api_token:
+    file: ./secrets/hopper_api_token
+  hopper_mongo_uri:
+    file: ./secrets/hopper_mongo_uri
+  hopper_amqp_uri:
+    file: ./secrets/hopper_amqp_uri
+  hopper_mongo_root_password:
+    file: ./secrets/hopper_mongo_root_password
+  hopper_mongo_password:
+    file: ./secrets/hopper_mongo_password
+  hopper_mongo_keyfile:
+    file: ./secrets/hopper_mongo_keyfile
+  hopper_amqp_password:
+    file: ./secrets/hopper_amqp_password

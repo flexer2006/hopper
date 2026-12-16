@@ -1404,8 +1404,12 @@ func TestWorkerConsumeIsolatesPanicAndContinues(t *testing.T) {
 		},
 	})
 
+	goodAcked := make(chan struct{})
 	bad := new(memDelivery{body: []byte("panic")})
-	good := new(memDelivery{body: jobBody(t)})
+	good := new(memDelivery{
+		body:  jobBody(t),
+		onAck: func() { close(goodAcked) },
+	})
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1419,9 +1423,13 @@ func TestWorkerConsumeIsolatesPanicAndContinues(t *testing.T) {
 		done <- wkr.Run(ctx, src)
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !good.acked.Load() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-goodAcked:
+	case <-timer.C:
+		t.Fatal("subsequent delivery was not acked in time")
 	}
 
 	cancel()

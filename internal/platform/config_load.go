@@ -3,9 +3,11 @@ package platform
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.uber.org/config"
@@ -37,6 +39,13 @@ type positiveIntBinding struct {
 type parsedEnvInt struct {
 	value int
 	set   bool
+}
+
+type secretBinding struct {
+	target      *string
+	env         string
+	fileEnv     string
+	defaultFile string
 }
 
 func Load() (Config, error) {
@@ -88,6 +97,11 @@ func (cfg *Config) applyEnvOverrides() error {
 	}
 
 	err = cfg.applyStringBindings()
+	if err != nil {
+		return err
+	}
+
+	err = cfg.applySecretBindings()
 	if err != nil {
 		return err
 	}
@@ -212,10 +226,7 @@ func (cfg *Config) applyIntBindings() error {
 
 func (cfg *Config) applyStringBindings() error {
 	bindings := []envBinding[string]{
-		{target: &cfg.APIToken, env: APITokenEnv, fallback: ""},
 		{target: &cfg.HTTPAddr, env: HTTPAddrEnv, fallback: DefaultHTTPAddr},
-		{target: &cfg.MongoURI, env: MongoURIEnv, fallback: ""},
-		{target: &cfg.AMQPURI, env: AMQPURIEnv, fallback: ""},
 		{target: &cfg.MongoDatabase, env: MongoDatabaseEnv, fallback: "hopper"},
 		{target: &cfg.MongoJobsCollection, env: MongoJobsCollectionEnv, fallback: "jobs"},
 		{target: &cfg.WorkerID, env: WorkerIDEnv, fallback: ""},
@@ -225,6 +236,31 @@ func (cfg *Config) applyStringBindings() error {
 	}
 
 	return applyBindings(bindings, applyStringBinding)
+}
+
+func (cfg *Config) applySecretBindings() error {
+	bindings := []secretBinding{
+		{
+			target:      &cfg.APIToken,
+			env:         APITokenEnv,
+			fileEnv:     APITokenFileEnv,
+			defaultFile: DefaultAPITokenFile,
+		},
+		{
+			target:      &cfg.MongoURI,
+			env:         MongoURIEnv,
+			fileEnv:     MongoURIFileEnv,
+			defaultFile: DefaultMongoURIFile,
+		},
+		{
+			target:      &cfg.AMQPURI,
+			env:         AMQPURIEnv,
+			fileEnv:     AMQPURIFileEnv,
+			defaultFile: DefaultAMQPURIFile,
+		},
+	}
+
+	return applyBindings(bindings, applySecretBinding)
 }
 
 func openConfigProvider(path string) (config.Provider, error) {
@@ -373,6 +409,86 @@ func applyStringBinding(binding envBinding[string]) error {
 	}
 
 	return nil
+}
+
+func applySecretBinding(binding secretBinding) error {
+	if raw := os.Getenv(binding.env); raw != "" {
+		*binding.target = raw
+
+		return nil
+	}
+
+	if filePath := os.Getenv(binding.fileEnv); filePath != "" {
+		val, err := readSecretFile(filePath)
+		if err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrConfig, binding.fileEnv, err)
+		}
+
+		*binding.target = val
+
+		return nil
+	}
+
+	if binding.defaultFile != "" {
+		val, err := readSecretFile(binding.defaultFile)
+		if err == nil {
+			*binding.target = val
+
+			return nil
+		}
+
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: %s: %w", ErrConfig, binding.defaultFile, err)
+		}
+	}
+
+	return nil
+}
+
+func readSecretFile(path string) (string, error) {
+	clean := filepath.Clean(path)
+	dir := filepath.Dir(clean)
+	name := filepath.Base(clean)
+
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", fmt.Errorf("open root %s: %w", dir, err)
+	}
+
+	defer func() {
+		_ = root.Close()
+	}()
+
+	info, err := root.Stat(name)
+	if err != nil {
+		return "", fmt.Errorf("stat %s: %w", path, err)
+	}
+
+	if info.IsDir() {
+		return "", fmt.Errorf("%w: %s is a directory", ErrConfig, path)
+	}
+
+	file, err := root.Open(name)
+	if err != nil {
+		return "", fmt.Errorf("open %s: %w", path, err)
+	}
+
+	data, readErr := io.ReadAll(io.LimitReader(file, maxSecretFileBytes+1))
+	closeErr := file.Close()
+
+	if readErr != nil {
+		return "", fmt.Errorf("read %s: %w", path, errors.Join(readErr, closeErr))
+	}
+
+	if closeErr != nil {
+		return "", fmt.Errorf("close %s: %w", path, closeErr)
+	}
+
+	if len(data) > maxSecretFileBytes {
+		return "", fmt.Errorf("%w: %s exceeds %d bytes", ErrConfig, path, maxSecretFileBytes)
+	}
+
+	return strings.TrimSpace(string(data)), nil
 }
 
 func parseEnvInt(envName string, minVal int) (parsedEnvInt, error) {

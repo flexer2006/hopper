@@ -7,6 +7,9 @@ db_name=${HOPPER_MONGO_DB:-hopper}
 user=${HOPPER_MONGO_USER:-hopper}
 root_user=${MONGO_INITDB_ROOT_USERNAME:-}
 pwd=${HOPPER_MONGO_PASSWORD:-}
+if [ -z "$pwd" ] && [ -n "${HOPPER_MONGO_PASSWORD_FILE:-}" ] && [ -f "$HOPPER_MONGO_PASSWORD_FILE" ]; then
+  pwd=$(tr -d '\r\n' < "$HOPPER_MONGO_PASSWORD_FILE")
+fi
 
 [ -n "$db_name" ] && [ "${#db_name}" -le 63 ] || die "HOPPER_MONGO_DB contains invalid characters"
 case "$db_name" in

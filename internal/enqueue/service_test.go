@@ -70,7 +70,7 @@ func TestEnqueueInsertConfirm(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
 
@@ -95,7 +95,7 @@ func TestEnqueueIdempotencyConflict(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
 
@@ -114,7 +114,7 @@ func TestEnqueueConfirmFail(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{err: errors.New("nack")})
 
@@ -131,7 +131,7 @@ func TestEnqueueRejects(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
 
@@ -162,7 +162,7 @@ func TestEnqueueNilPublisher(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, nil)
 
@@ -179,7 +179,7 @@ func TestEnqueueDuplicatePendingRetryDoesNotPublishJobs(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, 30*time.Second)
 	pub := new(recIntents)
 	svc := enqueue.NewService(st, pub)
@@ -228,7 +228,7 @@ func TestEnqueuePendingConfirmRetryAfterFail(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	pub := &recIntents{err: errors.New("nack")}
 	svc := enqueue.NewService(st, pub)
@@ -264,7 +264,7 @@ func TestEnqueuePublishedShortCircuit(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	pub := new(recIntents)
 	svc := enqueue.NewService(st, pub)
@@ -304,7 +304,7 @@ func TestEnqueueInsertFailureSurfacesError(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(failingInsertStore{Store: st}, stubPub{})
 
@@ -406,7 +406,7 @@ func TestEnqueueConcurrentDuplicateKeyATIDEM06(t *testing.T) {
 	t.Parallel()
 
 	st := persistmem.New(func() time.Time {
-		return time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 	}, time.Second)
 	svc := enqueue.NewService(st, stubPub{})
 

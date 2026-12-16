@@ -113,7 +113,7 @@ func TestServiceUnconfigured(t *testing.T) {
 func TestServiceDeliverOutcomes(t *testing.T) {
 	t.Parallel()
 
-	now := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	now := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
 
 	t.Run("200 success", func(t *testing.T) {
 		t.Parallel()

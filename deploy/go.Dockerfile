@@ -7,6 +7,7 @@ WORKDIR /src
 
 ENV CGO_ENABLED=0 \
     GOOS=linux \
+    GOARCH=amd64 \
     GOFLAGS="-trimpath" \
     GOTOOLCHAIN=local
 

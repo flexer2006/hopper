@@ -56,8 +56,11 @@ type Config struct {
 }
 
 const (
+	secretsDir                   = "/run/secrets"
 	ConfigFileEnv                = "HOPPER_CONFIG_FILE"
 	APITokenEnv                  = "HOPPER_API_TOKEN"
+	APITokenFileEnv              = "HOPPER_API_TOKEN_FILE"
+	DefaultAPITokenFile          = secretsDir + "/hopper_api_token"
 	APIShutdownTimeoutEnv        = "HOPPER_API_SHUTDOWN_TIMEOUT"
 	WorkerShutdownTimeoutEnv     = "HOPPER_WORKER_SHUTDOWN_TIMEOUT"
 	RelayIntervalEnv             = "HOPPER_RELAY_INTERVAL"
@@ -71,7 +74,12 @@ const (
 	RateLimitBurstEnv            = "HOPPER_RATE_LIMIT_BURST"
 	TrustXFFHopsEnv              = "HOPPER_TRUST_XFF_HOPS"
 	MongoURIEnv                  = "HOPPER_MONGO_URI"
+	MongoURIFileEnv              = "HOPPER_MONGO_URI_FILE"
+	DefaultMongoURIFile          = secretsDir + "/hopper_mongo_uri"
 	AMQPURIEnv                   = "HOPPER_AMQP_URI"
+	AMQPURIFileEnv               = "HOPPER_AMQP_URI_FILE"
+	DefaultAMQPURIFile           = secretsDir + "/hopper_amqp_uri"
+	maxSecretFileBytes           = 4096
 	MongoDatabaseEnv             = "HOPPER_MONGO_DATABASE"
 	MongoJobsCollectionEnv       = "HOPPER_MONGO_JOBS_COLLECTION"
 	PrefetchEnv                  = "HOPPER_PREFETCH"

@@ -180,7 +180,7 @@ func newFixture(tb testing.TB) apiFixture {
 func newFixtureLog(tb testing.TB, log *zap.Logger) apiFixture {
 	tb.Helper()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	st := persistmem.New(clk.Now, 30*time.Second)
 	broker := new(recBroker)
 
@@ -1084,7 +1084,7 @@ func TestHealthzPartialDown503(t *testing.T) {
 func TestHealthzProbeTimeoutCoalescingAndTTL(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	mongoProbe := &blockingProbe{
 		name:    "mongo",
 		started: make(chan struct{}),
@@ -1160,7 +1160,7 @@ func TestHealthzProbeTimeoutCoalescingAndTTL(t *testing.T) {
 func TestCreateJobPayloadTooLargeUnderBodyCap(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	st := persistmem.New(clk.Now, 30*time.Second)
 
 	rel := dispatch.NewRelay(st, new(recBroker), dispatch.Config{
@@ -1193,7 +1193,7 @@ func TestCreateJobPayloadTooLargeUnderBodyCap(t *testing.T) {
 func TestCreateJobBodyTooLarge413(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	st := persistmem.New(clk.Now, 30*time.Second)
 
 	rel := dispatch.NewRelay(st, new(recBroker), dispatch.Config{
@@ -1223,7 +1223,7 @@ func TestCreateJobBodyTooLarge413(t *testing.T) {
 func TestRateLimitBeforeAuth(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	h := httpapi.New(httpapi.Options{
 		Now:            clk.Now,
 		Token:          testutil.ValidToken(),
@@ -1248,7 +1248,7 @@ func TestRateLimitBeforeAuth(t *testing.T) {
 func TestXFFIgnoredWhenHopsZero(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	h := httpapi.New(httpapi.Options{
 		Now:            clk.Now,
 		Token:          testutil.ValidToken(),
@@ -1295,7 +1295,7 @@ func TestBearerSchemeCaseInsensitive(t *testing.T) {
 func TestXFFMultipleHeaderLinesCoalescedWhenTrusted(t *testing.T) {
 	t.Parallel()
 
-	clk := testutil.NewFrozenClock(time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 	h := httpapi.New(httpapi.Options{
 		Now:            clk.Now,
 		Token:          testutil.ValidToken(),

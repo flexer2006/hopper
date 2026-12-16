@@ -1,85 +1,299 @@
 version: '3'
 
+output: group
+set: [errexit, nounset, pipefail]
+
 vars:
-  TIMEOUT: 5m
+  TEST_TIMEOUT: 5m
+  INTEGRATION_TIMEOUT: 15m
+  LINT_TIMEOUT: 5m
   TEST_FLAGS: -race -count=1 -shuffle=on -covermode=atomic
+  INTEGRATION_TAG: integration
+  INTEGRATION_TEST_FLAGS: -race -count=1 -shuffle=on
+  COVER_PROFILE: coverage.out
+  BENCHTIME: 1s
 
 env:
   GOTOOLCHAIN: local
-  GOTMPDIR: '{{default (printf "%s/.cache/go-tmp" .ROOT_DIR) .GOTMPDIR}}'
+  GOBIN: '{{joinPath .ROOT_DIR ".cache" "bin"}}'
+  PATH: '{{joinPath .ROOT_DIR ".cache" "bin"}}:{{.PATH}}'
+  GOTMPDIR: '{{default (joinPath .ROOT_DIR ".cache" "go-tmp") .GOTMPDIR}}'
 
 tasks:
-  chup:
+  default:
+    desc: List available tasks
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go mod tidy
-      - go mod verify
-      - go vet ./...
-      - PATH="$(go env GOPATH)/bin:$PATH" golangci-lint run --timeout={{.TIMEOUT}} ./...
-      - PATH="$(go env GOPATH)/bin:$PATH" go-arch-lint check
+      - task --list
+    silent: true
 
-  deps:
+  _prepare:
+    internal: true
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go mod tidy
+      - mkdir -p "$GOBIN" "$GOTMPDIR"
 
-  fmt-check:
-    cmds:
-      - test -z "$(gofmt -l .)"
+  tools:
+    desc: Check required developer tools
+    deps: [tools:check]
 
-  vet:
+  tools:check:
+    desc: Verify installed developer tools
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go vet ./...
-      - go vet -tags=integration ./...
-
-  lint:
-    cmds:
-      - mkdir -p "$GOTMPDIR"
-      - PATH="$(go env GOPATH)/bin:$PATH" golangci-lint run --timeout={{.TIMEOUT}} ./...
-      - PATH="$(go env GOPATH)/bin:$PATH" go-arch-lint check
-
-  deadcode:
-    cmds:
-      - mkdir -p "$GOTMPDIR"
       - |
-        out="$(go run golang.org/x/tools/cmd/deadcode@v0.53.0 ./... | grep -v '^internal/testutil/' || true)"
-        if [ -n "$out" ]; then
-          echo "$out"
+        missing=0
+        for tool in golangci-lint go-arch-lint deadcode govulncheck; do
+          if ! command -v "$tool" >/dev/null 2>&1; then
+            printf 'missing: %s\n' "$tool"
+            missing=1
+          else
+            printf 'found:   %s\n' "$tool"
+          fi
+        done
+        if [ "$missing" -ne 0 ]; then
+          printf '\nRun: task tools:upgrade\n'
           exit 1
         fi
 
-  vuln:
+  tools:upgrade:
+    desc: Install or rebuild all Go-based developer tools with the local Go toolchain
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+      - |
+        export PATH="$GOBIN:$PATH"
+        go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+        go install github.com/fe3dback/go-arch-lint@latest
+        go install golang.org/x/tools/cmd/deadcode@latest
+        go install golang.org/x/vuln/cmd/govulncheck@latest
+        printf '\nInstalled tools in %s:\n' "$GOBIN"
+        for tool in golangci-lint go-arch-lint deadcode govulncheck; do
+          command -v "$tool"
+        done
+
+  tools:upgrade-golangci:
+    desc: Upgrade golangci-lint to the latest version
+    deps: [_prepare]
+    cmds:
+      - go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+
+  tools:upgrade-arch:
+    desc: Upgrade go-arch-lint to the latest version
+    deps: [_prepare]
+    cmds:
+      - go install github.com/fe3dback/go-arch-lint@latest
+
+  tools:upgrade-deadcode:
+    desc: Upgrade deadcode to the latest version
+    deps: [_prepare]
+    cmds:
+      - go install golang.org/x/tools/cmd/deadcode@latest
+
+  tools:upgrade-vuln:
+    desc: Upgrade govulncheck to the latest version
+    deps: [_prepare]
+    cmds:
+      - go install golang.org/x/vuln/cmd/govulncheck@latest
+
+  deps:
+    desc: Download and verify Go module dependencies
+    deps: [_prepare]
+    cmds:
+      - go mod download
+      - go mod verify
+
+  deps:tidy:
+    desc: Update go.mod and go.sum to match the source tree
+    deps: [_prepare]
+    cmds:
+      - go mod tidy
+
+  deps:check:
+    desc: Check module tidiness without modifying go.mod or go.sum
+    deps: [_prepare]
+    cmds:
+      - go mod tidy -diff
+      - go mod verify
+
+  deps:upgrade:
+    desc: Upgrade direct and indirect module dependencies
+    deps: [_prepare]
+    cmds:
+      - go get -u ./...
+      - go mod tidy
+      - go mod verify
+
+  deps:upgrade-patch:
+    desc: Upgrade dependencies to the latest compatible patch versions
+    deps: [_prepare]
+    cmds:
+      - go get -u=patch ./...
+      - go mod tidy
+      - go mod verify
+
+  fmt:
+    desc: Format all Go source files
+    cmds:
+      - gofmt -w .
+
+  fmt:check:
+    desc: Check Go formatting without modifying files
+    aliases: [fmt-check]
+    cmds:
+      - |
+        files="$(gofmt -l .)"
+        if [ -n "$files" ]; then
+          printf '%s\n' "$files"
+          exit 1
+        fi
+
+  fix:
+    desc: Apply Go built-in modernizers to all packages
+    deps: [_prepare]
+    preconditions:
+      - sh: 'go version | grep -Eq "go1\.(2[6-9]|[3-9][0-9])([.]|$)"'
+        msg: 'go fix modernizers require Go 1.26 or newer.'
+    cmds:
+      - go fix ./...
+
+  vet:
+    desc: Run go vet for regular and integration-tagged packages
+    deps: [_prepare]
+    cmds:
+      - go vet ./...
+      - go vet -tags={{.INTEGRATION_TAG}} ./...
+
+  lint:
+    desc: Run all configured Go linters
+    deps: [lint:golangci, lint:arch]
+
+  lint:golangci:
+    desc: Run golangci-lint
+    deps: [_prepare]
+    preconditions:
+      - sh: command -v golangci-lint >/dev/null 2>&1
+        msg: 'golangci-lint is missing. Run task tools:upgrade.'
+    cmds:
+      - golangci-lint run --timeout={{.LINT_TIMEOUT}} ./...
+
+  lint:arch:
+    desc: Check package dependency architecture
+    deps: [_prepare]
+    preconditions:
+      - sh: command -v go-arch-lint >/dev/null 2>&1
+        msg: 'go-arch-lint is missing. Run task tools:upgrade.'
+    cmds:
+      - go-arch-lint check
+
+  deadcode:
+    desc: Detect unreachable code, including test-reachable code
+    deps: [_prepare]
+    preconditions:
+      - sh: command -v deadcode >/dev/null 2>&1
+        msg: 'deadcode is missing. Run task tools:upgrade.'
+    cmds:
+      - deadcode -test ./...
+
+  vuln:
+    desc: Scan the project for known vulnerabilities
+    deps: [_prepare]
+    preconditions:
+      - sh: command -v govulncheck >/dev/null 2>&1
+        msg: 'govulncheck is missing. Run task tools:upgrade.'
+    cmds:
+      - govulncheck ./...
 
   test:
+    desc: Run unit tests with race detection, shuffle and coverage
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go test ./... {{.TEST_FLAGS}} -timeout={{.TIMEOUT}} -coverprofile=coverage.out
-      - go tool cover -func=coverage.out | awk '/^total:/ { printf "  ----\n  %5s  total\n", $3; exit }'
+      - go test ./... {{.TEST_FLAGS}} -timeout={{.TEST_TIMEOUT}} -coverprofile={{.COVER_PROFILE}}
+      - go tool cover -func={{.COVER_PROFILE}} | awk '/^total:/ { printf "  ----\n  %5s  total\n", $3; exit }'
 
-  test-race:
+  test:fast:
+    desc: Run unit tests without race detection or coverage instrumentation
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go test -race -count=1 ./...
+      - go test ./... -count=1 -shuffle=on -timeout={{.TEST_TIMEOUT}}
 
-  test-integration:
+  test:race:
+    desc: Run unit tests with race detector
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go test -tags=integration ./...
+      - go test -race -count=1 -shuffle=on -timeout={{.TEST_TIMEOUT}} ./...
+
+  test:integration:
+    desc: Run integration-tagged tests with race detection
+    deps: [_prepare]
+    cmds:
+      - go test -tags={{.INTEGRATION_TAG}} ./... {{.INTEGRATION_TEST_FLAGS}} -timeout={{.INTEGRATION_TIMEOUT}}
 
   bench:
+    desc: Run Go benchmarks with memory allocation statistics
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go test -run=^$ -bench=. -benchmem ./...
+      - go test -run='^$' -bench=. -benchmem -benchtime={{.BENCHTIME}} ./...
 
   cover:
+    desc: Generate test coverage profile
+    deps: [_prepare]
     cmds:
-      - mkdir -p "$GOTMPDIR"
-      - go test -coverprofile=coverage.out ./...
+      - go test -coverprofile={{.COVER_PROFILE}} ./...
 
-  cover-func:
+  cover:func:
+    desc: Show per-function coverage
+    preconditions:
+      - sh: test -f {{.COVER_PROFILE}}
+        msg: 'Coverage profile not found. Run task cover or task test first.'
     cmds:
-      - go tool cover -func=coverage.out
+      - go tool cover -func={{.COVER_PROFILE}}
+
+  cover:html:
+    desc: Generate HTML coverage report
+    preconditions:
+      - sh: test -f {{.COVER_PROFILE}}
+        msg: 'Coverage profile not found. Run task cover or task test first.'
+    cmds:
+      - go tool cover -html={{.COVER_PROFILE}} -o coverage.html
+
+  check:
+    desc: Run complete local quality gate without modifying project files
+    cmds:
+      - task: deps:check
+      - task: fmt:check
+      - task: vet
+      - task: lint
+      - task: deadcode
+      - task: vuln
+      - task: test
+
+  ci:
+    desc: Run CI quality gate, including integration tests
+    cmds:
+      - task: check
+      - task: test:integration
+
+  chtupv:
+    desc: Upgrade dependencies, verify, modernize, lint and test
+    cmds:
+      - task: deps:upgrade
+      - task: deps:check
+      - task: fix
+      - task: fmt
+      - task: fmt:check
+      - task: vet
+      - task: lint
+      - task: deadcode
+      - task: vuln
+      - task: test
+      - task: test:integration
+
+  refresh:
+    desc: Upgrade developer tools and run complete project modernization
+    cmds:
+      - task: tools:upgrade
+      - task: chtupv
+
+  test-all:
+    desc: Run unit, race and integration test suites
+    cmds:
+      - task: test
+      - task: test:integration

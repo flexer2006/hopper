@@ -19,7 +19,7 @@ import (
 )
 
 func BenchmarkCreateJob(b *testing.B) {
-	clk := testutil.NewFrozenClock(time.Date(2026, 9, 17, 12, 0, 0, 0, time.UTC))
+	clk := testutil.NewFrozenClock(time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC))
 
 	st := persistmem.New(clk.Now, 30*time.Second)
 	broker := new(recBroker)

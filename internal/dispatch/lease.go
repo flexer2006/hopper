@@ -15,6 +15,8 @@ const (
 	maxTickTimeout     = 30 * time.Second
 )
 
+var errRelayPanic = errors.New("relay tick panic")
+
 func (r *Relay) Run(ctx context.Context) error {
 	grp, grpCtx := errgroup.WithContext(ctx)
 
@@ -67,7 +69,7 @@ func (r *Relay) loop(ctx context.Context, period time.Duration, tick func(contex
 			return ctx.Err()
 		case <-ticker.C:
 			tickCtx, cancel := context.WithTimeout(ctx, timeout)
-			tickErr := tick(tickCtx)
+			tickErr := r.tickSafe(tickCtx, tick)
 
 			cancel()
 
@@ -88,4 +90,21 @@ func tickTimeout(period time.Duration) time.Duration {
 	}
 
 	return period
+}
+
+func (r *Relay) tickSafe(ctx context.Context, tick func(context.Context) error) error {
+	var tickErr error
+
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.log.Error("relay panic", zap.String("panic_type", fmt.Sprintf("%T", rec)))
+				tickErr = errRelayPanic
+			}
+		}()
+
+		tickErr = tick(ctx)
+	}()
+
+	return tickErr
 }

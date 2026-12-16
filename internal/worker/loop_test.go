@@ -1381,3 +1381,70 @@ func TestRunReturnsErrorWhenNackFailsOrSourceFails(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkerConsumeIsolatesPanicAndContinues(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, 3)
+
+	httpStub := new(stubHTTP{code: http.StatusOK})
+	core, logs := observer.New(zapcore.WarnLevel)
+
+	wkr := worker.New(st, httpStub, new(recOutbox{}), nil, zap.New(core), worker.Config{
+		WorkerID: "w-panic",
+		Now:      clk.Now,
+		ParseEnqueue: func(body []byte) (string, error) {
+			if string(body) == "panic" {
+				panic("boom")
+			}
+
+			return broker.ParseEnqueue(body)
+		},
+	})
+
+	bad := new(memDelivery{body: []byte("panic")})
+	good := new(memDelivery{body: jobBody(t)})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	src := new(chanSource{ch: make(chan worker.Delivery, 2)})
+	src.ch <- bad
+	src.ch <- good
+
+	done := make(chan error, 1)
+	go func() {
+		done <- wkr.Run(ctx, src)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !good.acked.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Fatalf("Run() err = %v, want nil", err)
+	}
+
+	if bad.acked.Load() || !bad.nacked.Load() || !bad.requeue.Load() {
+		t.Fatalf("panicking delivery acked=%v nacked=%v requeue=%v, want false/true/true",
+			bad.acked.Load(), bad.nacked.Load(), bad.requeue.Load())
+	}
+
+	if !good.acked.Load() || good.nacked.Load() {
+		t.Fatalf("subsequent delivery acked=%v nacked=%v, want true/false",
+			good.acked.Load(), good.nacked.Load())
+	}
+
+	if httpStub.n.Load() != 1 {
+		t.Fatalf("http calls = %d, want 1", httpStub.n.Load())
+	}
+
+	if logs.FilterMessage("worker panic").Len() != 1 {
+		t.Fatalf("worker panic log count = %d, want 1", logs.FilterMessage("worker panic").Len())
+	}
+}

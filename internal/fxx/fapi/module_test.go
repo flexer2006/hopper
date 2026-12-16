@@ -194,8 +194,9 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 		procDone <- platform.RunProcessWithContext(procCtx, "api", proc)
 	}()
 
-	client := &http.Client{Timeout: 5 * time.Second}
-	defer client.CloseIdleConnections()
+	transport := &http.Transport{DisableKeepAlives: true}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	defer transport.CloseIdleConnections()
 
 	deadline := time.Now().Add(3 * time.Second)
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -259,11 +260,15 @@ func TestInFlightHTTPCompletesOnShutdownATOPS03(t *testing.T) {
 
 			return
 		}
-		defer func() { _ = resp.Body.Close() }()
-
 		raw, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
 		if readErr != nil {
 			reqDone <- httpRes{status: resp.StatusCode, err: readErr}
+
+			return
+		}
+		if closeErr != nil {
+			reqDone <- httpRes{status: resp.StatusCode, err: closeErr}
 
 			return
 		}

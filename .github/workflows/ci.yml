@@ -232,19 +232,23 @@ jobs:
           rate_limit_burst: 10000
           YAML
 
-          printf '%s\n' "ci_ephemeral_token_0123456789abcdef012345" > /tmp/hopper_api_token
-          printf '%s\n' "mongodb://127.0.0.1:27017/hopper?replicaSet=rs0&directConnection=true" > /tmp/hopper_mongo_uri
-          printf '%s\n' "amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/" > /tmp/hopper_amqp_uri
-
-          export HOPPER_CONFIG_FILE=deploy/hopper.yaml
-          export HOPPER_API_TOKEN_FILE=/tmp/hopper_api_token
-          export HOPPER_MONGO_URI_FILE=/tmp/hopper_mongo_uri
-          export HOPPER_AMQP_URI_FILE=/tmp/hopper_amqp_uri
+          mkdir -p deploy/secrets
+          printf '%s\n' "ci_ephemeral_token_0123456789abcdef012345" > deploy/secrets/hopper_api_token
+          printf '%s\n' "mongodb://127.0.0.1:27017/hopper?replicaSet=rs0&directConnection=true" > deploy/secrets/hopper_mongo_uri
+          printf '%s\n' "amqp://hopper:ci_hopper_amqp_pass@127.0.0.1:5672/" > deploy/secrets/hopper_amqp_uri
 
           go build -o /tmp/hopper-ci ./cmd/hopper
-          /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &
+          HOPPER_CONFIG_FILE=deploy/hopper.yaml \
+            HOPPER_API_TOKEN_FILE=deploy/secrets/hopper_api_token \
+            HOPPER_MONGO_URI_FILE=deploy/secrets/hopper_mongo_uri \
+            HOPPER_AMQP_URI_FILE=deploy/secrets/hopper_amqp_uri \
+            /tmp/hopper-ci api >/tmp/hopper-api.log 2>&1 &
           API_PID=$!
-          /tmp/hopper-ci worker >/tmp/hopper-worker.log 2>&1 &
+          HOPPER_CONFIG_FILE=deploy/hopper.yaml \
+            HOPPER_API_TOKEN_FILE=deploy/secrets/hopper_api_token \
+            HOPPER_MONGO_URI_FILE=deploy/secrets/hopper_mongo_uri \
+            HOPPER_AMQP_URI_FILE=deploy/secrets/hopper_amqp_uri \
+            /tmp/hopper-ci worker >/tmp/hopper-worker.log 2>&1 &
           WORKER_PID=$!
 
           ready=false

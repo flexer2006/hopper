@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,10 +75,10 @@ func loadLabConfig(t *testing.T) labConfig {
 	}
 
 	cfg := labConfig{
-		APIToken:   stringField(doc, "api_token"),
-		MongoURI:   loopbackMongo(stringField(doc, "mongo_uri")),
+		APIToken:   resolveSecret(t, doc, "api_token", "HOPPER_API_TOKEN_FILE", "deploy/secrets/hopper_api_token"),
+		MongoURI:   loopbackMongo(resolveSecret(t, doc, "mongo_uri", "HOPPER_MONGO_URI_FILE", "deploy/secrets/hopper_mongo_uri")),
 		MongoDB:    stringField(doc, "mongo_database"),
-		AMQPURI:    loopbackAMQP(stringField(doc, "amqp_uri")),
+		AMQPURI:    loopbackAMQP(resolveSecret(t, doc, "amqp_uri", "HOPPER_AMQP_URI_FILE", "deploy/secrets/hopper_amqp_uri")),
 		Collection: stringField(doc, "mongo_jobs_collection"),
 	}
 
@@ -86,6 +87,29 @@ func loadLabConfig(t *testing.T) labConfig {
 	}
 
 	return cfg
+}
+
+func resolveSecret(t *testing.T, doc map[string]any, yamlKey, envFileKey, secretRelPath string) string {
+	t.Helper()
+
+	if val := stringField(doc, yamlKey); val != "" {
+		return val
+	}
+
+	if envPath := os.Getenv(envFileKey); envPath != "" {
+		if raw, err := os.ReadFile(envPath); err == nil {
+			if val := strings.TrimSpace(string(raw)); val != "" {
+				return val
+			}
+		}
+	}
+
+	defaultPath := filepath.Join(testutil.ModuleRoot(t), secretRelPath)
+	if raw, err := os.ReadFile(defaultPath); err == nil {
+		return strings.TrimSpace(string(raw))
+	}
+
+	return ""
 }
 
 func stringField(doc map[string]any, key string) string {

@@ -26,6 +26,10 @@ type dlqHit struct {
 	cycle      int
 }
 
+type panicJobs struct {
+	*stubJobs
+}
+
 type recPub struct {
 	err error
 	got [][2]string
@@ -721,6 +725,40 @@ func TestRelayLoopRunsHealingOnHealingIntervalAndBoundsTick(t *testing.T) {
 
 		if jobs.healingCallsCount() != 1 {
 			t.Fatalf("after 5s healing=%d, want 1", jobs.healingCallsCount())
+		}
+	})
+}
+
+func (p *panicJobs) ListPending(ctx context.Context, limit int) ([]dispatch.Intent, error) {
+	if p.pendingCallsCount() == 0 {
+		_, _ = p.stubJobs.ListPending(ctx, limit)
+
+		panic("relay boom")
+	}
+
+	return p.stubJobs.ListPending(ctx, limit)
+}
+
+//nolint:paralleltest // synctest.Test forbids T.Parallel
+func TestRelayLoopIsolatesPanicAndContinues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		jobs := &panicJobs{stubJobs: &stubJobs{}}
+
+		rel := dispatch.NewRelay(jobs, new(recPub), dispatch.Config{
+			Interval: time.Second,
+			Healing:  time.Hour,
+			Lease:    time.Hour,
+			Limit:    8,
+		}, zap.NewNop())
+
+		stop := rel.Start(t.Context())
+		defer stopRelay(t, stop)
+
+		synctest.Wait()
+		synctest.Sleep(2 * time.Second)
+
+		if got := jobs.pendingCallsCount(); got < 2 {
+			t.Fatalf("ListPending calls = %d, want >= 2 after panic recovery", got)
 		}
 	})
 }

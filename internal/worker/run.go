@@ -12,6 +12,8 @@ type Source interface {
 	Next(ctx context.Context) (Delivery, error)
 }
 
+var errProcessPanic = errors.New("worker process panic")
+
 func (w *Worker) Run(ctx context.Context, src Source) error {
 	if w == nil || src == nil {
 		return ErrUnconfigured
@@ -37,7 +39,7 @@ func (w *Worker) consume(ctx context.Context, src Source) error {
 		}
 
 		procCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.budget)
-		procErr := w.Process(procCtx, msg)
+		procErr := w.processSafe(procCtx, msg)
 
 		cancel()
 
@@ -54,4 +56,21 @@ func (w *Worker) consume(ctx context.Context, src Source) error {
 			}
 		}
 	}
+}
+
+func (w *Worker) processSafe(ctx context.Context, msg Delivery) error {
+	var procErr error
+
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				w.log.Error("worker panic", zap.String("panic_type", fmt.Sprintf("%T", rec)))
+				procErr = errProcessPanic
+			}
+		}()
+
+		procErr = w.Process(ctx, msg)
+	}()
+
+	return procErr
 }

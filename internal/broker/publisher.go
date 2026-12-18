@@ -97,7 +97,7 @@ func (pub *Publisher) Publish(ctx context.Context, queue string, body []byte) er
 		return ErrNoConfirm
 	}
 
-	return waitConfirmAndReturn(waitCtx, cancel, waiter, retCh)
+	return awaitConfirm(waitCtx, cancel, waiter, retCh)
 }
 
 func (pub *Publisher) PublishJob(ctx context.Context, queue, jobID string) error {
@@ -145,19 +145,21 @@ func (pub *Publisher) PublishMalformedDLQ(ctx context.Context, raw []byte) error
 	return pub.Publish(ctx, domain.QueueDLQ, body)
 }
 
-func newReturningPublisher(publish publishFunc, timeout time.Duration) *Publisher {
+func newPublisher(publish publishFunc, timeout time.Duration) *Publisher {
 	if timeout <= 0 {
 		timeout = DefaultConfirmTimeout
 	}
 
+	const sz = 1
+
 	return new(Publisher{
 		publish: publish,
 		timeout: timeout,
-		sem:     make(chan struct{}, 1),
+		sem:     make(chan struct{}, sz),
 	})
 }
 
-func waitConfirmAndReturn(
+func awaitConfirm(
 	waitCtx context.Context,
 	cancel context.CancelFunc,
 	waiter ConfirmWaiter,
@@ -166,10 +168,12 @@ func waitConfirmAndReturn(
 	if retCh == nil {
 		acked, waitErr := waiter.WaitContext(waitCtx)
 
-		return interpretConfirm(acked, waitErr)
+		return confirmError(acked, waitErr)
 	}
 
-	confirmCh := make(chan confirmResult, 1)
+	const sz = 1
+
+	confirmCh := make(chan confirmResult, sz)
 
 	go func() {
 		acked, waitErr := waiter.WaitContext(waitCtx)
@@ -187,14 +191,14 @@ func waitConfirmAndReturn(
 
 		res := <-confirmCh
 
-		return interpretConfirm(res.acked, res.err)
+		return confirmError(res.acked, res.err)
 
 	case res := <-confirmCh:
 		if ret, ok := drainReturns(retCh); ok {
 			return unroutableError(&ret)
 		}
 
-		return interpretConfirm(res.acked, res.err)
+		return confirmError(res.acked, res.err)
 	}
 }
 
@@ -235,7 +239,7 @@ func unroutableError(ret *amqp.Return) error {
 	)
 }
 
-func interpretConfirm(acked bool, waitErr error) error {
+func confirmError(acked bool, waitErr error) error {
 	if waitErr != nil {
 		if errors.Is(waitErr, context.DeadlineExceeded) || errors.Is(waitErr, context.Canceled) {
 			return fmt.Errorf("%w: %w", ErrConfirmTimeout, waitErr)

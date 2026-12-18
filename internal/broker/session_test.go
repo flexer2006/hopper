@@ -405,7 +405,7 @@ func TestURIAndErrorRedaction(t *testing.T) {
 		}
 	})
 
-	t.Run("ScrubErrorForTest scrubs nested url.Error and scheme userinfo", func(t *testing.T) {
+	t.Run("ScrubError scrubs nested url.Error and scheme userinfo", func(t *testing.T) {
 		t.Parallel()
 
 		inner := &url.Error{
@@ -414,7 +414,7 @@ func TestURIAndErrorRedaction(t *testing.T) {
 			Err: errors.New("connect amqp://" + "svc:topsecret" + "@rabbit.internal:5672/: refused"),
 		}
 
-		scrubbed := broker.ScrubErrorForTest(inner)
+		scrubbed := broker.ScrubError(inner)
 		if strings.Contains(scrubbed.Error(), "p@ssword") || strings.Contains(scrubbed.Error(), "topsecret") {
 			t.Fatalf("scrubbed error leaked secret: %v", scrubbed)
 		}
@@ -462,7 +462,7 @@ func TestSessionLifecycleAndReconnect(t *testing.T) {
 		secondConn = &fakeSessionConn{channels: []*fakeSessionChannel{pub2}, closeErr: amqp.ErrClosed}
 		thirdConn = &fakeSessionConn{channels: []*fakeSessionChannel{pub3}, closeErr: amqp.ErrClosed}
 
-		sess := broker.NewSessionWithDialForTest(broker.SessionConfig{
+		sess := broker.NewSessionWithDial(broker.SessionConfig{
 			URI:            testURI,
 			ConfirmTimeout: time.Second,
 			InitialBackoff: 5 * time.Millisecond,
@@ -553,7 +553,7 @@ func TestSessionLifecycleAndReconnect(t *testing.T) {
 		conn1 := &fakeSessionConn{channels: []*fakeSessionChannel{pub1, sub1}, closeErr: amqp.ErrClosed}
 		conn2 := &fakeSessionConn{channels: []*fakeSessionChannel{pub2, sub2}, closeErr: amqp.ErrClosed}
 
-		sess := broker.NewSessionWithDialForTest(broker.SessionConfig{
+		sess := broker.NewSessionWithDial(broker.SessionConfig{
 			URI:            testURI,
 			ConfirmTimeout: time.Second,
 			InitialBackoff: 5 * time.Millisecond,
@@ -667,7 +667,7 @@ func TestSessionLifecycleAndReconnect(t *testing.T) {
 
 		pubCh := newFakeSessionChannel()
 		conn := &fakeSessionConn{channels: []*fakeSessionChannel{pubCh}}
-		doubleSess := broker.NewSessionWithDialForTest(broker.SessionConfig{
+		doubleSess := broker.NewSessionWithDial(broker.SessionConfig{
 			URI: testURI,
 		}, func(_ string) (broker.SessionConnForTest, error) {
 			return conn, nil

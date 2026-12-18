@@ -255,61 +255,15 @@ func TestTTLMillisMatchesSecondsTimes1000(t *testing.T) {
 	}
 }
 
-func TestPrepareConfirmDeclarePrefetch1(t *testing.T) {
-	t.Parallel()
-
-	fake := &fakeTopo{}
-
-	err := broker.PrepareWithPrefetch(fake, fake, broker.PrefetchCount)
-	if err != nil {
-		t.Fatalf("PrepareWithPrefetch: %v", err)
-	}
-
-	if !fake.confirmed || !fake.confirmWait {
-		t.Fatalf("confirm.select noWait=false required, got confirmed=%v wait=%v", fake.confirmed, fake.confirmWait)
-	}
-
-	if fake.qosCount != broker.PrefetchCount || fake.qosSize != 0 || fake.qosGlobal {
-		t.Fatalf("qos = count=%d size=%d global=%v, want prefetch 1", fake.qosCount, fake.qosSize, fake.qosGlobal)
-	}
-}
-
-func TestPrepareErrorPaths(t *testing.T) {
-	t.Parallel()
-
-	cases := [...]struct {
-		make func(err error) *fakeTopo
-		name string
-	}{
-		{name: "confirm", make: func(err error) *fakeTopo { return &fakeTopo{confirmErr: err} }},
-		{name: "exchange", make: func(err error) *fakeTopo { return &fakeTopo{exchangeErr: err} }},
-		{name: "qos", make: func(err error) *fakeTopo { return &fakeTopo{qosErr: err} }},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			want := errors.New(tc.name)
-			fake := tc.make(want)
-
-			err := broker.PrepareWithPrefetch(fake, fake, broker.PrefetchCount)
-			if !errors.Is(err, want) {
-				t.Fatalf("err = %v", err)
-			}
-		})
-	}
-}
-
-func TestSetPrefetchCountAndConfiguredPrepare(t *testing.T) {
+func TestSetPrefetch(t *testing.T) {
 	t.Parallel()
 
 	t.Run("applies configured count", func(t *testing.T) {
 		t.Parallel()
 
 		fake := &fakeTopo{}
-		if err := broker.SetPrefetchCount(fake, 4); err != nil {
-			t.Fatalf("SetPrefetchCount(4): %v", err)
+		if err := broker.SetPrefetch(fake, 4); err != nil {
+			t.Fatalf("SetPrefetch(4): %v", err)
 		}
 		if fake.qosCount != 4 || fake.qosSize != 0 || fake.qosGlobal {
 			t.Fatalf("qos = count=%d size=%d global=%v, want 4/0/false", fake.qosCount, fake.qosSize, fake.qosGlobal)
@@ -321,11 +275,11 @@ func TestSetPrefetchCountAndConfiguredPrepare(t *testing.T) {
 
 		for _, count := range [...]int{0, -1} {
 			fake := &fakeTopo{}
-			if err := broker.SetPrefetchCount(fake, count); err == nil {
-				t.Fatalf("SetPrefetchCount(%d): expected error", count)
+			if err := broker.SetPrefetch(fake, count); !errors.Is(err, broker.ErrInvalidPrefetch) {
+				t.Fatalf("SetPrefetch(%d) = %v, want ErrInvalidPrefetch", count, err)
 			}
 			if fake.qosCount != 0 {
-				t.Fatalf("SetPrefetchCount(%d) reached Qos", count)
+				t.Fatalf("SetPrefetch(%d) reached Qos", count)
 			}
 		}
 	})
@@ -335,29 +289,8 @@ func TestSetPrefetchCountAndConfiguredPrepare(t *testing.T) {
 
 		want := errors.New("qos")
 		fake := &fakeTopo{qosErr: want}
-		if err := broker.SetPrefetchCount(fake, 2); !errors.Is(err, want) {
+		if err := broker.SetPrefetch(fake, 2); !errors.Is(err, want) {
 			t.Fatalf("err = %v, want %v", err, want)
-		}
-	})
-
-	t.Run("configured prepare applies count once", func(t *testing.T) {
-		t.Parallel()
-
-		fake := &fakeTopo{}
-		if err := broker.PrepareWithPrefetch(fake, fake, 4); err != nil {
-			t.Fatalf("PrepareWithPrefetch(4): %v", err)
-		}
-		if fake.qosCount != 4 || fake.qosSize != 0 || fake.qosGlobal {
-			t.Fatalf("qos = count=%d size=%d global=%v, want 4/0/false", fake.qosCount, fake.qosSize, fake.qosGlobal)
-		}
-	})
-
-	t.Run("configured prepare rejects invalid count", func(t *testing.T) {
-		t.Parallel()
-
-		fake := &fakeTopo{}
-		if err := broker.PrepareWithPrefetch(fake, fake, 0); err == nil {
-			t.Fatal("PrepareWithPrefetch(0): expected error")
 		}
 	})
 }

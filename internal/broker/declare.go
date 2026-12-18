@@ -19,7 +19,7 @@ type qosChannel interface {
 	Qos(prefetchCount, prefetchSize int, global bool) error
 }
 
-func SetPrefetchCount(channel qosChannel, count int) error {
+func SetPrefetch(channel qosChannel, count int) error {
 	if count < 1 {
 		return fmt.Errorf("invalid prefetch: %w", ErrInvalidPrefetch)
 	}
@@ -38,12 +38,12 @@ func Declare(channel topologyChannel) error {
 		return fmt.Errorf("exchange declare %s: %w", ExchangeDelayDLX, err)
 	}
 
-	err = declareBoundQueue(channel, QueueJobs, nil)
+	err = declareQueue(channel, QueueJobs, nil)
 	if err != nil {
 		return err
 	}
 
-	err = declareBoundQueue(channel, domain.QueueDLQ, nil)
+	err = declareQueue(channel, domain.QueueDLQ, nil)
 	if err != nil {
 		return err
 	}
@@ -55,7 +55,7 @@ func Declare(channel topologyChannel) error {
 
 	buckets := domain.DelayBuckets()
 	for idx, name := range domain.DelayQueues() {
-		err = declareBoundQueue(channel, name, DelayQueueArgs(buckets[idx]))
+		err = declareQueue(channel, name, DelayQueueArgs(buckets[idx]))
 		if err != nil {
 			return err
 		}
@@ -73,7 +73,7 @@ func PreparePublisher(pub topologyChannel) error {
 	return Declare(pub)
 }
 
-func declareBoundQueue(channel topologyChannel, name string, args amqp.Table) error {
+func declareQueue(channel topologyChannel, name string, args amqp.Table) error {
 	err := channel.ExchangeDeclare(name, exchangeKindDirect, true, false, false, false, nil)
 	if err != nil {
 		return fmt.Errorf("exchange declare %s: %w", name, err)

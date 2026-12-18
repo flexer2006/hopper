@@ -11,7 +11,7 @@ func TTLMillis(seconds int) int32 {
 		return 0
 	}
 
-	return int32(seconds) * int32(msPerSecond)
+	return int32(seconds * msPerSecond)
 }
 
 func DelayQueueArgs(seconds int) amqp.Table {

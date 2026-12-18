@@ -220,7 +220,7 @@ func TestProductionSourceNeverConsumes(t *testing.T) {
 		}
 
 		switch sel.Sel.Name {
-		case "Consume", "PrepareWithPrefetch", "SetPrefetchCount", "Qos", "Deliveries", "CancelConsumer":
+		case "Consume", "SetPrefetch", "Qos", "Deliveries", "CancelConsumer":
 			t.Errorf("%s: API graph must not touch consumer plumbing (%s)", fset.Position(sel.Pos()), sel.Sel.Name)
 		}
 

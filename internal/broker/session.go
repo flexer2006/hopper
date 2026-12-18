@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -82,68 +83,48 @@ type sessionBundle struct {
 }
 
 func NewSession(cfg SessionConfig) *Session {
-	confirmTimeout := cfg.ConfirmTimeout
-	if confirmTimeout <= 0 {
-		confirmTimeout = DefaultConfirmTimeout
+	if cfg.ConfirmTimeout <= 0 {
+		cfg.ConfirmTimeout = DefaultConfirmTimeout
 	}
 
-	initialBackoff := cfg.InitialBackoff
-	if initialBackoff <= 0 {
-		initialBackoff = defaultInitialBackoff
+	if cfg.InitialBackoff <= 0 {
+		cfg.InitialBackoff = defaultInitialBackoff
 	}
 
-	maxBackoff := cfg.MaxBackoff
-	if maxBackoff <= 0 {
-		maxBackoff = defaultMaxBackoff
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = defaultMaxBackoff
 	}
 
-	if maxBackoff < initialBackoff {
-		maxBackoff = initialBackoff
+	cfg.MaxBackoff = max(cfg.MaxBackoff, cfg.InitialBackoff)
+	cfg.Log = cmp.Or(cfg.Log, zap.NewNop())
+
+	if cfg.Consume || cfg.ConsumerQueue != "" {
+		cfg.Consume = true
+		cfg.ConsumerQueue = cmp.Or(cfg.ConsumerQueue, QueueJobs)
+		cfg.ConsumerTag = cmp.Or(cfg.ConsumerTag, defaultConsumerTag)
+		cfg.Prefetch = cmp.Or(cfg.Prefetch, PrefetchCount)
 	}
 
-	log := cfg.Log
-	if log == nil {
-		log = zap.NewNop()
-	}
+	sess := new(Session{
+		cfg:            cfg,
+		dial:           dialConn,
+		log:            cfg.Log,
+		initialBackoff: cfg.InitialBackoff,
+		maxBackoff:     cfg.MaxBackoff,
+		consumerQueue:  cfg.ConsumerQueue,
+		consumerTag:    cfg.ConsumerTag,
+		prefetch:       cfg.Prefetch,
+		wantConsumer:   cfg.Consume,
+		subUpdates:     make(chan (<-chan amqp.Delivery), 1),
+		stopCh:         make(chan struct{}),
+		cancelCh:       make(chan struct{}),
+	})
 
-	wantConsumer := cfg.Consume || cfg.ConsumerQueue != ""
-	queue := cfg.ConsumerQueue
-	tag := cfg.ConsumerTag
-	prefetch := cfg.Prefetch
-
-	if wantConsumer {
-		if queue == "" {
-			queue = QueueJobs
-		}
-
-		if tag == "" {
-			tag = defaultConsumerTag
-		}
-
-		if prefetch == 0 {
-			prefetch = PrefetchCount
-		}
-	}
-
-	sess := new(Session)
-	sess.cfg = cfg
-	sess.dial = dialSessionConn
-	sess.log = log
-	sess.initialBackoff = initialBackoff
-	sess.maxBackoff = maxBackoff
-	sess.consumerQueue = queue
-	sess.consumerTag = tag
-	sess.prefetch = prefetch
-	sess.wantConsumer = wantConsumer
-	sess.subUpdates = make(chan (<-chan amqp.Delivery), 1)
-	sess.stopCh = make(chan struct{})
-	sess.cancelCh = make(chan struct{})
-
-	if wantConsumer {
+	if cfg.Consume {
 		sess.deliveries = make(chan amqp.Delivery)
 	}
 
-	sess.pub = newReturningPublisher(sess.publishCurrent, confirmTimeout)
+	sess.pub = newPublisher(sess.publish, cfg.ConfirmTimeout)
 
 	return sess
 }
@@ -187,28 +168,28 @@ func (sess *Session) Start(ctx context.Context) error {
 
 	err = ctx.Err()
 	if err != nil {
-		sess.finishStartFailure()
+		sess.abortStart()
 
 		return err
 	}
 
 	err = ValidateURI(sess.cfg.URI)
 	if err != nil {
-		sess.finishStartFailure()
+		sess.abortStart()
 
 		return err
 	}
 
-	bundle, err := sess.connectAndPrepare()
+	bundle, err := sess.connect()
 	if err != nil {
-		sess.finishStartFailure()
+		sess.abortStart()
 
 		return err
 	}
 
 	err = ctx.Err()
 	if err != nil {
-		sess.finishStartFailure()
+		sess.abortStart()
 
 		return errors.Join(err, closeBundle(bundle))
 	}
@@ -318,7 +299,7 @@ func (conn amqpConn) Channel() (sessionChannel, error) {
 	return channel, nil
 }
 
-func dialSessionConn(uri string) (sessionConn, error) {
+func dialConn(uri string) (sessionConn, error) {
 	conn, err := Open(uri)
 	if err != nil {
 		return nil, err
@@ -344,7 +325,7 @@ func (sess *Session) beginStart() error {
 	return nil
 }
 
-func (sess *Session) finishStartFailure() {
+func (sess *Session) abortStart() {
 	sess.mu.Lock()
 	sess.starting = false
 	sess.mu.Unlock()
@@ -359,7 +340,7 @@ func (sess *Session) commitStart(bundle *sessionBundle) error {
 		return errors.Join(ErrUnavailable, closeBundle(bundle))
 	}
 
-	sess.installBundleLocked(bundle)
+	sess.setBundleLocked(bundle)
 	sess.starting = false
 	sess.started = true
 	sess.mu.Unlock()
@@ -377,14 +358,14 @@ func (sess *Session) commitStart(bundle *sessionBundle) error {
 	return nil
 }
 
-func (sess *Session) installBundleLocked(bundle *sessionBundle) {
+func (sess *Session) setBundleLocked(bundle *sessionBundle) {
 	sess.conn = bundle.conn
 	sess.pubCh = bundle.pubCh
 	sess.subCh = bundle.subCh
 	sess.retCh = bundle.retCh
 }
 
-func (sess *Session) connectAndPrepare() (*sessionBundle, error) {
+func (sess *Session) connect() (*sessionBundle, error) {
 	conn, err := sess.dial(sess.cfg.URI)
 	if err != nil {
 		return nil, scrubURLError(err)
@@ -394,7 +375,7 @@ func (sess *Session) connectAndPrepare() (*sessionBundle, error) {
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("amqp publisher channel: %w", scrubURLError(err)),
-			closeIgnoringClosed(conn),
+			closeIfOpen(conn),
 		)
 	}
 
@@ -402,8 +383,8 @@ func (sess *Session) connectAndPrepare() (*sessionBundle, error) {
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("amqp prepare publisher: %w", scrubURLError(err)),
-			closeIgnoringClosed(pubCh),
-			closeIgnoringClosed(conn),
+			closeIfOpen(pubCh),
+			closeIfOpen(conn),
 		)
 	}
 
@@ -414,7 +395,7 @@ func (sess *Session) connectAndPrepare() (*sessionBundle, error) {
 	bundle.connClose = conn.NotifyClose(make(chan *amqp.Error, 1))
 	bundle.pubClose = pubCh.NotifyClose(make(chan *amqp.Error, 1))
 
-	if !sess.wantConsumer || sess.isConsumerCanceled() {
+	if !sess.wantConsumer || sess.canceled() {
 		return bundle, nil
 	}
 
@@ -430,11 +411,11 @@ func (sess *Session) prepareConsumer(bundle *sessionBundle) (*sessionBundle, err
 		)
 	}
 
-	err = SetPrefetchCount(subCh, sess.prefetch)
+	err = SetPrefetch(subCh, sess.prefetch)
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("amqp consumer qos: %w", scrubURLError(err)),
-			closeIgnoringClosed(subCh),
+			closeIfOpen(subCh),
 			closeBundle(bundle),
 		)
 	}
@@ -443,7 +424,7 @@ func (sess *Session) prepareConsumer(bundle *sessionBundle) (*sessionBundle, err
 	if err != nil {
 		return nil, errors.Join(
 			fmt.Errorf("amqp consume: %w", scrubURLError(err)),
-			closeIgnoringClosed(subCh),
+			closeIfOpen(subCh),
 			closeBundle(bundle),
 		)
 	}
@@ -461,11 +442,11 @@ func (sess *Session) supervise(
 	subClose <-chan *amqp.Error,
 ) {
 	for {
-		if sess.isConsumerCanceled() {
+		if sess.canceled() {
 			subClose = nil
 		}
 
-		reason, ok := sess.awaitDisconnect(connClose, pubClose, subClose)
+		reason, ok := sess.waitDisconnect(connClose, pubClose, subClose)
 		if !ok {
 			return
 		}
@@ -477,7 +458,7 @@ func (sess *Session) supervise(
 			sess.log.Warn("amqp clear active failed", zap.Error(clearErr))
 		}
 
-		bundle, reconnected := sess.reconnectLoop()
+		bundle, reconnected := sess.reconnect()
 		if !reconnected {
 			return
 		}
@@ -488,7 +469,7 @@ func (sess *Session) supervise(
 	}
 }
 
-func (sess *Session) awaitDisconnect(
+func (sess *Session) waitDisconnect(
 	connClose <-chan *amqp.Error,
 	pubClose <-chan *amqp.Error,
 	subClose <-chan *amqp.Error,
@@ -498,27 +479,27 @@ func (sess *Session) awaitDisconnect(
 		return "", false
 
 	case amqpErr, ok := <-connClose:
-		return formatCloseReason("connection", amqpErr, ok), !sess.isStopping()
+		return formatCloseReason("connection", amqpErr, ok), !sess.stopping()
 
 	case amqpErr, ok := <-pubClose:
-		return formatCloseReason("publisher_channel", amqpErr, ok), !sess.isStopping()
+		return formatCloseReason("publisher_channel", amqpErr, ok), !sess.stopping()
 
 	case amqpErr, ok := <-subClose:
-		return formatCloseReason("consumer_channel", amqpErr, ok), !sess.isStopping()
+		return formatCloseReason("consumer_channel", amqpErr, ok), !sess.stopping()
 	}
 }
 
-func (sess *Session) reconnectLoop() (*sessionBundle, bool) {
+func (sess *Session) reconnect() (*sessionBundle, bool) {
 	backoff := sess.initialBackoff
 
 	for {
-		if sess.isStopping() {
+		if sess.stopping() {
 			return nil, false
 		}
 
-		bundle, err := sess.connectAndPrepare()
+		bundle, err := sess.connect()
 		if err == nil {
-			if sess.installReconnected(bundle) {
+			if sess.applyReconnect(bundle) {
 				return bundle, true
 			}
 
@@ -539,7 +520,7 @@ func (sess *Session) reconnectLoop() (*sessionBundle, bool) {
 	}
 }
 
-func (sess *Session) installReconnected(bundle *sessionBundle) bool {
+func (sess *Session) applyReconnect(bundle *sessionBundle) bool {
 	sess.mu.Lock()
 	if sess.stopped {
 		sess.mu.Unlock()
@@ -552,12 +533,12 @@ func (sess *Session) installReconnected(bundle *sessionBundle) bool {
 		return false
 	}
 
-	sess.installBundleLocked(bundle)
+	sess.setBundleLocked(bundle)
 	canceled := sess.consumerCanceled
 	sess.mu.Unlock()
 
 	if sess.wantConsumer && !canceled && bundle.deliveries != nil {
-		sess.pushDeliveriesUpdate(bundle.deliveries)
+		sess.pushDeliveries(bundle.deliveries)
 	}
 
 	sess.log.Info("amqp session reconnected")
@@ -565,7 +546,7 @@ func (sess *Session) installReconnected(bundle *sessionBundle) bool {
 	return true
 }
 
-func (sess *Session) pushDeliveriesUpdate(deliveries <-chan amqp.Delivery) {
+func (sess *Session) pushDeliveries(deliveries <-chan amqp.Delivery) {
 	select {
 	case <-sess.subUpdates:
 	default:
@@ -584,7 +565,7 @@ func (sess *Session) forwardDeliveries(initial <-chan amqp.Delivery) {
 
 	for {
 		if current == nil {
-			next, ok := sess.waitNextDeliveries()
+			next, ok := sess.nextDeliveries()
 			if !ok {
 				return
 			}
@@ -598,7 +579,7 @@ func (sess *Session) forwardDeliveries(initial <-chan amqp.Delivery) {
 		if !open {
 			current = nil
 
-			if sess.isConsumerCanceled() || sess.isStopping() {
+			if sess.canceled() || sess.stopping() {
 				return
 			}
 
@@ -613,7 +594,7 @@ func (sess *Session) forwardDeliveries(initial <-chan amqp.Delivery) {
 	}
 }
 
-func (sess *Session) waitNextDeliveries() (<-chan amqp.Delivery, bool) {
+func (sess *Session) nextDeliveries() (<-chan amqp.Delivery, bool) {
 	select {
 	case next, open := <-sess.subUpdates:
 		return next, open
@@ -634,7 +615,7 @@ func (sess *Session) closeDeliveries() {
 	})
 }
 
-func (sess *Session) publishCurrent(
+func (sess *Session) publish(
 	ctx context.Context,
 	exchange, key string,
 	msg amqp.Publishing,
@@ -688,7 +669,7 @@ func (sess *Session) closeActive() error {
 	return closeResources(subCh, pubCh, conn)
 }
 
-func (sess *Session) isStopping() bool {
+func (sess *Session) stopping() bool {
 	select {
 	case <-sess.stopCh:
 		return true
@@ -698,7 +679,7 @@ func (sess *Session) isStopping() bool {
 	}
 }
 
-func (sess *Session) isConsumerCanceled() bool {
+func (sess *Session) canceled() bool {
 	sess.mu.RLock()
 	defer sess.mu.RUnlock()
 
@@ -717,21 +698,21 @@ func closeResources(subCh, pubCh sessionChannel, conn sessionConn) error {
 	var errs []error
 
 	if subCh != nil {
-		errs = append(errs, closeIgnoringClosed(subCh))
+		errs = append(errs, closeIfOpen(subCh))
 	}
 
 	if pubCh != nil {
-		errs = append(errs, closeIgnoringClosed(pubCh))
+		errs = append(errs, closeIfOpen(pubCh))
 	}
 
 	if conn != nil {
-		errs = append(errs, closeIgnoringClosed(conn))
+		errs = append(errs, closeIfOpen(conn))
 	}
 
 	return errors.Join(errs...)
 }
 
-func closeIgnoringClosed(closer io.Closer) error {
+func closeIfOpen(closer io.Closer) error {
 	if closer == nil {
 		return nil
 	}
@@ -849,7 +830,7 @@ func redactUserinfo(raw string) string {
 		}
 
 		afterScheme := sepIdx + len(schemeSep)
-		authorityEnd := authorityStopIndex(rest[afterScheme:])
+		authorityEnd := authorityEnd(rest[afterScheme:])
 		authority := rest[afterScheme : afterScheme+authorityEnd]
 
 		_, hostPart, found := strings.CutLast(authority, "@")
@@ -868,7 +849,7 @@ func redactUserinfo(raw string) string {
 	}
 }
 
-func authorityStopIndex(segment string) int {
+func authorityEnd(segment string) int {
 	for idx := range len(segment) {
 		ch := segment[idx]
 		if ch == '/' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '"' || ch == '\'' {

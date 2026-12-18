@@ -466,7 +466,7 @@ func TestPublishNotifyReturnReturnsErrUnroutable(t *testing.T) {
 		t.Parallel()
 
 		retCh := make(chan amqp.Return, 2)
-		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		pub := broker.NewReturningPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			retCh <- amqp.Return{
 				ReplyCode:  312,
@@ -493,7 +493,7 @@ func TestPublishNotifyReturnReturnsErrUnroutable(t *testing.T) {
 			release: make(chan struct{}),
 			acked:   true,
 		}
-		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		pub := broker.NewReturningPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return waiter, nil
 		}, retCh, broker.DefaultConfirmTimeout)
@@ -515,7 +515,7 @@ func TestPublishNotifyReturnReturnsErrUnroutable(t *testing.T) {
 		retCh := make(chan amqp.Return, 2)
 		retCh <- amqp.Return{ReplyCode: 312, ReplyText: "STALE"}
 
-		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		pub := broker.NewReturningPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return stubWaiter{acked: true}, nil
 		}, retCh, broker.DefaultConfirmTimeout)
@@ -532,7 +532,7 @@ func TestPublishNotifyReturnReturnsErrUnroutable(t *testing.T) {
 		retCh := make(chan amqp.Return)
 		close(retCh)
 
-		pub := broker.NewReturningPublisherForTest(func(_ context.Context, _, _ string, _ amqp.Publishing,
+		pub := broker.NewReturningPublisher(func(_ context.Context, _, _ string, _ amqp.Publishing,
 		) (broker.ConfirmWaiter, error) {
 			return stubWaiter{acked: true}, nil
 		}, retCh, broker.DefaultConfirmTimeout)
@@ -615,27 +615,4 @@ func TestPublishConfirmedErrorPaths(t *testing.T) {
 			t.Fatalf("err = %v, want %v", err, want)
 		}
 	})
-}
-
-func TestLazyPublisherNilChannelIsUnavailable(t *testing.T) {
-	t.Parallel()
-
-	pub := broker.LazyPublisher(func() *amqp.Channel { return nil }, broker.DefaultConfirmTimeout)
-	if pub == nil {
-		t.Fatal("LazyPublisher = nil")
-	}
-
-	err := pub.PublishJob(t.Context(), broker.QueueJobs, testJobID)
-	if !errors.Is(err, broker.ErrUnavailable) {
-		t.Fatalf("err = %v, want ErrUnavailable", err)
-	}
-
-	if errors.Is(err, broker.ErrNoConfirm) || errors.Is(err, broker.ErrURI) {
-		t.Fatal("unavailable must not alias ErrNoConfirm or ErrURI")
-	}
-
-	nilFnPub := broker.LazyPublisher(nil, broker.DefaultConfirmTimeout)
-	if err = nilFnPub.PublishJob(t.Context(), broker.QueueJobs, testJobID); !errors.Is(err, broker.ErrUnavailable) {
-		t.Fatalf("nil fn err = %v, want ErrUnavailable", err)
-	}
 }

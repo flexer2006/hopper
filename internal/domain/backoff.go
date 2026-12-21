@@ -1,7 +1,5 @@
 package domain
 
-import "strconv"
-
 const (
 	QueueJobs = "jobs"
 	QueueDLQ  = "jobs.dlq"
@@ -11,6 +9,22 @@ const (
 	delayQueuePrefix  = "jobs.delay."
 	delayQueueSuffix  = "s"
 	minDelaySeconds   = 1
+	delayBucketCount  = backoffShiftCap + 1
+
+	delay1s  = 1
+	delay2s  = 2
+	delay4s  = 4
+	delay8s  = 8
+	delay16s = 16
+	delay32s = 32
+
+	queueDelay1s  = delayQueuePrefix + "1" + delayQueueSuffix
+	queueDelay2s  = delayQueuePrefix + "2" + delayQueueSuffix
+	queueDelay4s  = delayQueuePrefix + "4" + delayQueueSuffix
+	queueDelay8s  = delayQueuePrefix + "8" + delayQueueSuffix
+	queueDelay16s = delayQueuePrefix + "16" + delayQueueSuffix
+	queueDelay32s = delayQueuePrefix + "32" + delayQueueSuffix
+	queueDelay60s = delayQueuePrefix + "60" + delayQueueSuffix
 )
 
 func BackoffSeconds(attemptsDone int) (int, error) {
@@ -18,46 +32,56 @@ func BackoffSeconds(attemptsDone int) (int, error) {
 		return 0, ErrInvalidBackoff
 	}
 
-	if attemptsDone >= backoffShiftCap {
-		return backoffCapSeconds, nil
-	}
-
-	return minDelaySeconds << attemptsDone, nil
+	return bucketAt(min(attemptsDone, delayBucketCount-1)), nil
 }
 
-func DelayQueue(seconds int) (string, error) {
-	if !isClassicDelay(seconds) {
-		return "", ErrInvalidBackoff
+func bucketAt(idx int) int {
+	if idx >= backoffShiftCap {
+		return backoffCapSeconds
 	}
 
-	return delayQueuePrefix + strconv.Itoa(seconds) + delayQueueSuffix, nil
+	return minDelaySeconds << idx
 }
 
-func isClassicDelay(seconds int) bool {
-	if seconds == backoffCapSeconds {
-		return true
-	}
+func DelayBuckets() [delayBucketCount]int {
+	var out [delayBucketCount]int
 
-	maxPower := minDelaySeconds << (backoffShiftCap - 1)
-	if seconds < minDelaySeconds || seconds > maxPower {
-		return false
-	}
-
-	return seconds&(seconds-1) == 0
-}
-
-func DelayBuckets() []int {
-	return []int{1, 2, 4, 8, 16, 32, 60}
-}
-
-func DelayQueues() []string {
-	buckets := DelayBuckets()
-	out := make([]string, len(buckets))
-
-	for idx, seconds := range buckets {
-		queue, _ := DelayQueue(seconds)
-		out[idx] = queue
+	for idx := range out {
+		out[idx] = bucketAt(idx)
 	}
 
 	return out
+}
+
+func DelayQueue(seconds int) (string, error) {
+	switch seconds {
+	case delay1s:
+		return queueDelay1s, nil
+	case delay2s:
+		return queueDelay2s, nil
+	case delay4s:
+		return queueDelay4s, nil
+	case delay8s:
+		return queueDelay8s, nil
+	case delay16s:
+		return queueDelay16s, nil
+	case delay32s:
+		return queueDelay32s, nil
+	case backoffCapSeconds:
+		return queueDelay60s, nil
+	default:
+		return "", ErrInvalidBackoff
+	}
+}
+
+func DelayQueues() [delayBucketCount]string {
+	return [delayBucketCount]string{
+		queueDelay1s,
+		queueDelay2s,
+		queueDelay4s,
+		queueDelay8s,
+		queueDelay16s,
+		queueDelay32s,
+		queueDelay60s,
+	}
 }

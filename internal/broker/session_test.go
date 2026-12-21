@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"go.uber.org/zap"
 
 	"github.com/flexer2006/hopper/internal/broker"
 )
@@ -22,15 +25,13 @@ type fakeSessionConn struct {
 	closeNotify []chan *amqp.Error
 	nextChIdx   int
 	mu          sync.Mutex
-	closed      bool
+	closed      atomic.Bool
 }
 
 type fakeSessionChannel struct {
-	publishErr  error
 	confirmErr  error
 	qosErr      error
 	consumeErr  error
-	cancelErr   error
 	closeErr    error
 	deliveries  chan amqp.Delivery
 	cancelTag   string
@@ -40,14 +41,16 @@ type fakeSessionChannel struct {
 	mu          sync.Mutex
 	confirmed   bool
 	declared    bool
-	closed      bool
 	canceled    bool
+	closed      atomic.Bool
 }
 
+const testAMQPURI = "amqp://" + "guest:guest" + "@127.0.0.1:5672/"
+
 func newFakeSessionChannel() *fakeSessionChannel {
-	return &fakeSessionChannel{
+	return new(fakeSessionChannel{
 		deliveries: make(chan amqp.Delivery, 4),
-	}
+	})
 }
 
 func (conn *fakeSessionConn) Channel() (broker.SessionChannelForTest, error) {
@@ -74,14 +77,14 @@ func (conn *fakeSessionConn) Channel() (broker.SessionChannelForTest, error) {
 
 func registerCloseNotify(
 	mu *sync.Mutex,
-	closed *bool,
+	closed *atomic.Bool,
 	list *[]chan *amqp.Error,
 	receiver chan *amqp.Error,
 ) chan *amqp.Error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if *closed {
+	if closed.Load() {
 		close(receiver)
 
 		return receiver
@@ -92,42 +95,42 @@ func registerCloseNotify(
 	return receiver
 }
 
+func closeNotifyAll(notifies []chan *amqp.Error, amqpErr *amqp.Error) {
+	for _, ch := range notifies {
+		if amqpErr != nil {
+			ch <- amqpErr
+		}
+
+		close(ch)
+	}
+}
+
 func (conn *fakeSessionConn) NotifyClose(receiver chan *amqp.Error) chan *amqp.Error {
 	return registerCloseNotify(&conn.mu, &conn.closed, &conn.closeNotify, receiver)
 }
 
 func (conn *fakeSessionConn) IsClosed() bool {
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-
-	return conn.closed
+	return conn.closed.Load()
 }
 
 func (conn *fakeSessionConn) Close() error {
-	conn.mu.Lock()
-	already := conn.closed
-	conn.closed = true
-	notifies := conn.closeNotify
-	conn.closeNotify = nil
-	closeErr := conn.closeErr
-	conn.mu.Unlock()
-
-	if !already {
-		for _, ch := range notifies {
-			close(ch)
-		}
-	}
-
-	return closeErr
+	return conn.shutdown(nil, false)
 }
 
 func (conn *fakeSessionConn) drop(amqpErr *amqp.Error) {
+	_ = conn.shutdown(amqpErr, true)
+}
+
+func (conn *fakeSessionConn) shutdown(amqpErr *amqp.Error, dropChannels bool) error {
 	conn.mu.Lock()
-	already := conn.closed
-	conn.closed = true
+	already := conn.closed.Swap(true)
 	notifies := conn.closeNotify
 	conn.closeNotify = nil
-	channels := append([]*fakeSessionChannel(nil), conn.channels...)
+	closeErr := conn.closeErr
+	var channels []*fakeSessionChannel
+	if dropChannels {
+		channels = slices.Clone(conn.channels)
+	}
 	conn.mu.Unlock()
 
 	for _, ch := range channels {
@@ -135,14 +138,10 @@ func (conn *fakeSessionConn) drop(amqpErr *amqp.Error) {
 	}
 
 	if !already {
-		for _, ch := range notifies {
-			if amqpErr != nil {
-				ch <- amqpErr
-			}
-
-			close(ch)
-		}
+		closeNotifyAll(notifies, amqpErr)
 	}
+
+	return closeErr
 }
 
 func (ch *fakeSessionChannel) Confirm(_ bool) error {
@@ -194,17 +193,8 @@ func (ch *fakeSessionChannel) PublishWithDeferredConfirmWithContext(
 	_, _ bool,
 	_ amqp.Publishing,
 ) (*amqp.DeferredConfirmation, error) {
-	ch.mu.Lock()
-	closed := ch.closed
-	pubErr := ch.publishErr
-	ch.mu.Unlock()
-
-	if closed {
+	if ch.closed.Load() {
 		return nil, amqp.ErrClosed
-	}
-
-	if pubErr != nil {
-		return nil, pubErr
 	}
 
 	return nil, errors.New("not used directly")
@@ -218,7 +208,7 @@ func (ch *fakeSessionChannel) NotifyReturn(c chan amqp.Return) chan amqp.Return 
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 
-	if ch.closed {
+	if ch.closed.Load() {
 		close(c)
 
 		return c
@@ -244,10 +234,6 @@ func (ch *fakeSessionChannel) Cancel(tag string, _ bool) error {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 
-	if ch.cancelErr != nil {
-		return ch.cancelErr
-	}
-
 	ch.cancelTag = tag
 	if !ch.canceled {
 		ch.canceled = true
@@ -258,16 +244,20 @@ func (ch *fakeSessionChannel) Cancel(tag string, _ bool) error {
 }
 
 func (ch *fakeSessionChannel) IsClosed() bool {
-	ch.mu.Lock()
-	defer ch.mu.Unlock()
-
-	return ch.closed
+	return ch.closed.Load()
 }
 
 func (ch *fakeSessionChannel) Close() error {
+	return ch.shutdown(nil)
+}
+
+func (ch *fakeSessionChannel) drop(amqpErr *amqp.Error) {
+	_ = ch.shutdown(amqpErr)
+}
+
+func (ch *fakeSessionChannel) shutdown(amqpErr *amqp.Error) error {
 	ch.mu.Lock()
-	already := ch.closed
-	ch.closed = true
+	already := ch.closed.Swap(true)
 	notifies := ch.closeNotify
 	ch.closeNotify = nil
 	returns := ch.returns
@@ -278,9 +268,7 @@ func (ch *fakeSessionChannel) Close() error {
 	ch.mu.Unlock()
 
 	if !already {
-		for _, c := range notifies {
-			close(c)
-		}
+		closeNotifyAll(notifies, amqpErr)
 
 		for _, r := range returns {
 			close(r)
@@ -292,37 +280,6 @@ func (ch *fakeSessionChannel) Close() error {
 	}
 
 	return closeErr
-}
-
-func (ch *fakeSessionChannel) drop(amqpErr *amqp.Error) {
-	ch.mu.Lock()
-	already := ch.closed
-	ch.closed = true
-	notifies := ch.closeNotify
-	ch.closeNotify = nil
-	returns := ch.returns
-	ch.returns = nil
-	canceled := ch.canceled
-	ch.canceled = true
-	ch.mu.Unlock()
-
-	if !already {
-		for _, c := range notifies {
-			if amqpErr != nil {
-				c <- amqpErr
-			}
-
-			close(c)
-		}
-
-		for _, r := range returns {
-			close(r)
-		}
-
-		if !canceled {
-			close(ch.deliveries)
-		}
-	}
 }
 
 func TestValidateURIAndOpen(t *testing.T) {
@@ -364,7 +321,7 @@ func TestValidateURIAndOpen(t *testing.T) {
 	t.Run("amqp parses", func(t *testing.T) {
 		t.Parallel()
 
-		err := broker.ValidateURI("amqp://" + "guest:guest" + "@127.0.0.1:5672/")
+		err := broker.ValidateURI(testAMQPURI)
 		if err != nil {
 			t.Fatalf("ValidateURI: %v", err)
 		}
@@ -408,11 +365,11 @@ func TestURIAndErrorRedaction(t *testing.T) {
 	t.Run("ScrubError scrubs nested url.Error and scheme userinfo", func(t *testing.T) {
 		t.Parallel()
 
-		inner := &url.Error{
+		inner := new(url.Error{
 			Op:  "dial",
 			URL: "amqps://" + "user:p@ssword" + "@rabbit.internal:5671/vhost",
 			Err: errors.New("connect amqp://" + "svc:topsecret" + "@rabbit.internal:5672/: refused"),
-		}
+		})
 
 		scrubbed := broker.ScrubError(inner)
 		if strings.Contains(scrubbed.Error(), "p@ssword") || strings.Contains(scrubbed.Error(), "topsecret") {
@@ -441,194 +398,175 @@ func TestURIAndErrorRedaction(t *testing.T) {
 func TestSessionLifecycleAndReconnect(t *testing.T) {
 	t.Parallel()
 
-	testURI := "amqp://" + "guest:guest" + "@127.0.0.1:5672/"
-
 	t.Run("reconnects on conn and pubCh close with backoff and clean Stop ignores ErrClosed", func(t *testing.T) {
 		t.Parallel()
 
-		var dialCalls atomic.Int32
-		var firstConn, secondConn, thirdConn *fakeSessionConn
+		synctest.Test(t, func(t *testing.T) {
+			newClosedPub := func() (*fakeSessionChannel, *fakeSessionConn) {
+				pub := newFakeSessionChannel()
+				pub.closeErr = amqp.ErrClosed
 
-		pub1 := newFakeSessionChannel()
-		pub1.closeErr = amqp.ErrClosed
+				return pub, newTestConn(amqp.ErrClosed, pub)
+			}
 
-		pub2 := newFakeSessionChannel()
-		pub2.closeErr = amqp.ErrClosed
+			var dialCalls atomic.Int32
 
-		pub3 := newFakeSessionChannel()
-		pub3.closeErr = amqp.ErrClosed
+			pub1, firstConn := newClosedPub()
+			pub2, secondConn := newClosedPub()
+			pub3, thirdConn := newClosedPub()
 
-		firstConn = &fakeSessionConn{channels: []*fakeSessionChannel{pub1}, closeErr: amqp.ErrClosed}
-		secondConn = &fakeSessionConn{channels: []*fakeSessionChannel{pub2}, closeErr: amqp.ErrClosed}
-		thirdConn = &fakeSessionConn{channels: []*fakeSessionChannel{pub3}, closeErr: amqp.ErrClosed}
+			sess := broker.NewSessionWithDial(broker.SessionConfig{
+				URI:            testAMQPURI,
+				ConfirmTimeout: time.Second,
+				InitialBackoff: 5 * time.Millisecond,
+				MaxBackoff:     15 * time.Millisecond,
+			}, func(_ string) (broker.SessionConnForTest, error) {
+				n := dialCalls.Add(1)
+				switch n {
+				case 1:
+					return firstConn, nil
+				case 2:
+					return nil, errors.New("dial amqp://" + "u:secret" + "@127.0.0.1:5672/: refused")
+				case 3:
+					return secondConn, nil
+				default:
+					return thirdConn, nil
+				}
+			})
 
-		sess := broker.NewSessionWithDial(broker.SessionConfig{
-			URI:            testURI,
-			ConfirmTimeout: time.Second,
-			InitialBackoff: 5 * time.Millisecond,
-			MaxBackoff:     15 * time.Millisecond,
-		}, func(_ string) (broker.SessionConnForTest, error) {
-			n := dialCalls.Add(1)
-			switch n {
-			case 1:
-				return firstConn, nil
-			case 2:
+			if sess.Healthy() {
+				t.Fatal("must not be healthy before Start")
+			}
 
-				return nil, errors.New("dial amqp://" + "u:secret" + "@127.0.0.1:5672/: refused")
-			case 3:
-				return secondConn, nil
-			default:
-				return thirdConn, nil
+			err := sess.Publisher().PublishJob(t.Context(), broker.QueueJobs, testJobID)
+			if !errors.Is(err, broker.ErrUnavailable) {
+				t.Fatalf("publish before Start = %v, want ErrUnavailable", err)
+			}
+
+			if err = sess.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			if !sess.Healthy() {
+				t.Fatal("initial session not healthy")
+			}
+
+			assertPreparedPublisher(t, pub1)
+
+			firstConn.drop(new(amqp.Error{Code: 320, Reason: "CONNECTION_FORCED"}))
+			synctest.Wait()
+
+			if dialCalls.Load() != 2 || sess.Healthy() {
+				t.Fatalf("expected failed dial #2 in backoff: dials=%d healthy=%v", dialCalls.Load(), sess.Healthy())
+			}
+
+			synctest.Sleep(5 * time.Millisecond)
+
+			if dialCalls.Load() != 3 || !sess.Healthy() {
+				t.Fatalf("expected reconnect on dial #3: dials=%d healthy=%v", dialCalls.Load(), sess.Healthy())
+			}
+
+			assertPreparedPublisher(t, pub2)
+
+			pub2.drop(new(amqp.Error{Code: 404, Reason: "NOT_FOUND"}))
+			synctest.Wait()
+
+			if dialCalls.Load() != 4 || !sess.Healthy() {
+				t.Fatalf("expected reconnect on dial #4: dials=%d healthy=%v", dialCalls.Load(), sess.Healthy())
+			}
+
+			assertPreparedPublisher(t, pub3)
+
+			if err = sess.Stop(t.Context()); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+
+			if sess.Healthy() {
+				t.Fatal("must be unhealthy after Stop")
+			}
+
+			if err = sess.Stop(t.Context()); err != nil {
+				t.Fatalf("second Stop: %v", err)
+			}
+
+			err = sess.Publisher().PublishJob(t.Context(), broker.QueueJobs, testJobID)
+			if !errors.Is(err, broker.ErrUnavailable) {
+				t.Fatalf("publish after Stop = %v, want ErrUnavailable", err)
 			}
 		})
-
-		if sess.Healthy() {
-			t.Fatal("must not be healthy before Start")
-		}
-
-		err := sess.Publisher().PublishJob(t.Context(), broker.QueueJobs, testJobID)
-		if !errors.Is(err, broker.ErrUnavailable) {
-			t.Fatalf("publish before Start = %v, want ErrUnavailable", err)
-		}
-
-		if err = sess.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-
-		if !sess.Healthy() || !pub1.confirmed || !pub1.declared || len(pub1.returns) != 1 {
-			t.Fatalf("initial session not prepared: healthy=%v confirmed=%v declared=%v returns=%d",
-				sess.Healthy(), pub1.confirmed, pub1.declared, len(pub1.returns))
-		}
-
-		firstConn.drop(&amqp.Error{Code: 320, Reason: "CONNECTION_FORCED"})
-
-		waitUntil(t, 2*time.Second, func() bool {
-			return dialCalls.Load() >= 3 && sess.Healthy()
-		})
-
-		if !pub2.confirmed || !pub2.declared || len(pub2.returns) != 1 {
-			t.Fatalf("reconnected pub2 not prepared: confirmed=%v declared=%v returns=%d",
-				pub2.confirmed, pub2.declared, len(pub2.returns))
-		}
-
-		pub2.drop(&amqp.Error{Code: 404, Reason: "NOT_FOUND"})
-
-		waitUntil(t, 2*time.Second, func() bool {
-			return dialCalls.Load() >= 4 && sess.Healthy()
-		})
-
-		if !pub3.confirmed || !pub3.declared || len(pub3.returns) != 1 {
-			t.Fatalf("reconnected pub3 not prepared: confirmed=%v declared=%v returns=%d",
-				pub3.confirmed, pub3.declared, len(pub3.returns))
-		}
-
-		if err = sess.Stop(t.Context()); err != nil {
-			t.Fatalf("Stop: %v", err)
-		}
-
-		if sess.Healthy() {
-			t.Fatal("must be unhealthy after Stop")
-		}
-
-		if err = sess.Stop(t.Context()); err != nil {
-			t.Fatalf("second Stop: %v", err)
-		}
-
-		err = sess.Publisher().PublishJob(t.Context(), broker.QueueJobs, testJobID)
-		if !errors.Is(err, broker.ErrUnavailable) {
-			t.Fatalf("publish after Stop = %v, want ErrUnavailable", err)
-		}
 	})
 
 	t.Run("consumer deliveries survive reconnect and CancelConsumer closes Deliveries", func(t *testing.T) {
 		t.Parallel()
 
-		var dialCalls atomic.Int32
+		synctest.Test(t, func(t *testing.T) {
+			var dialCalls atomic.Int32
 
-		pub1 := newFakeSessionChannel()
-		sub1 := newFakeSessionChannel()
-		pub2 := newFakeSessionChannel()
-		sub2 := newFakeSessionChannel()
+			pub1 := newFakeSessionChannel()
+			sub1 := newFakeSessionChannel()
+			pub2 := newFakeSessionChannel()
+			sub2 := newFakeSessionChannel()
 
-		conn1 := &fakeSessionConn{channels: []*fakeSessionChannel{pub1, sub1}, closeErr: amqp.ErrClosed}
-		conn2 := &fakeSessionConn{channels: []*fakeSessionChannel{pub2, sub2}, closeErr: amqp.ErrClosed}
+			conn1 := newTestConn(amqp.ErrClosed, pub1, sub1)
+			conn2 := newTestConn(amqp.ErrClosed, pub2, sub2)
 
-		sess := broker.NewSessionWithDial(broker.SessionConfig{
-			URI:            testURI,
-			ConfirmTimeout: time.Second,
-			InitialBackoff: 5 * time.Millisecond,
-			MaxBackoff:     10 * time.Millisecond,
-			Consume:        true,
-			Prefetch:       2,
-			ConsumerTag:    "worker-1",
-		}, func(_ string) (broker.SessionConnForTest, error) {
-			if dialCalls.Add(1) == 1 {
-				return conn1, nil
+			sess := broker.NewSessionWithDial(broker.SessionConfig{
+				URI:            testAMQPURI,
+				ConfirmTimeout: time.Second,
+				InitialBackoff: 5 * time.Millisecond,
+				MaxBackoff:     10 * time.Millisecond,
+				Consume:        true,
+				Prefetch:       2,
+				ConsumerTag:    "worker-1",
+			}, func(_ string) (broker.SessionConnForTest, error) {
+				if dialCalls.Add(1) == 1 {
+					return conn1, nil
+				}
+
+				return conn2, nil
+			})
+
+			if err := sess.Start(t.Context()); err != nil {
+				t.Fatalf("Start: %v", err)
 			}
 
-			return conn2, nil
-		})
-
-		if err := sess.Start(t.Context()); err != nil {
-			t.Fatalf("Start: %v", err)
-		}
-
-		if sub1.qosCount != 2 {
-			t.Fatalf("qosCount = %d, want 2", sub1.qosCount)
-		}
-
-		sub1.deliveries <- amqp.Delivery{Body: []byte("first")}
-
-		select {
-		case got := <-sess.Deliveries():
-			if string(got.Body) != "first" {
-				t.Fatalf("first delivery = %q", got.Body)
+			if sub1.qosCount != 2 {
+				t.Fatalf("qosCount = %d, want 2", sub1.qosCount)
 			}
-		case <-time.After(time.Second):
-			t.Fatal("timeout waiting for first delivery")
-		}
 
-		sub1.drop(&amqp.Error{Code: 500, Reason: "sub drop"})
+			sub1.deliveries <- amqp.Delivery{Body: []byte("first")}
+			assertRecvDelivery(t, sess.Deliveries(), "first")
 
-		waitUntil(t, 2*time.Second, func() bool {
-			return dialCalls.Load() >= 2 && sess.Healthy()
-		})
+			sub1.drop(new(amqp.Error{Code: 500, Reason: "sub drop"}))
+			synctest.Wait()
 
-		sub2.deliveries <- amqp.Delivery{Body: []byte("second")}
-
-		select {
-		case got := <-sess.Deliveries():
-			if string(got.Body) != "second" {
-				t.Fatalf("second delivery = %q", got.Body)
+			if dialCalls.Load() != 2 || !sess.Healthy() {
+				t.Fatalf("expected reconnect on dial #2: dials=%d healthy=%v", dialCalls.Load(), sess.Healthy())
 			}
-		case <-time.After(time.Second):
-			t.Fatal("timeout waiting for second delivery after reconnect")
-		}
 
-		if err := sess.CancelConsumer(""); err != nil {
-			t.Fatalf("CancelConsumer: %v", err)
-		}
+			sub2.deliveries <- amqp.Delivery{Body: []byte("second")}
+			assertRecvDelivery(t, sess.Deliveries(), "second")
 
-		if sub2.cancelTag != "worker-1" {
-			t.Fatalf("cancelTag = %q, want worker-1", sub2.cancelTag)
-		}
+			if err := sess.CancelConsumer(""); err != nil {
+				t.Fatalf("CancelConsumer: %v", err)
+			}
 
-		select {
-		case _, open := <-sess.Deliveries():
-			if open {
+			if sub2.cancelTag != "worker-1" {
+				t.Fatalf("cancelTag = %q, want worker-1", sub2.cancelTag)
+			}
+
+			if _, open := <-sess.Deliveries(); open {
 				t.Fatal("expected Deliveries to close after CancelConsumer")
 			}
-		case <-time.After(time.Second):
-			t.Fatal("timeout waiting for Deliveries to close")
-		}
 
-		if !sess.Healthy() {
-			t.Fatal("publisher session must stay healthy during consumer drain")
-		}
+			if !sess.Healthy() {
+				t.Fatal("publisher session must stay healthy during consumer drain")
+			}
 
-		if err := sess.Stop(t.Context()); err != nil {
-			t.Fatalf("Stop: %v", err)
-		}
+			if err := sess.Stop(t.Context()); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+		})
 	})
 
 	t.Run("start errors and nil guards", func(t *testing.T) {
@@ -660,15 +598,15 @@ func TestSessionLifecycleAndReconnect(t *testing.T) {
 		canceledCtx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		canceledSess := broker.NewSession(broker.SessionConfig{URI: testURI})
+		canceledSess := broker.NewSession(broker.SessionConfig{URI: testAMQPURI})
 		if err = canceledSess.Start(canceledCtx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled Start = %v", err)
 		}
 
 		pubCh := newFakeSessionChannel()
-		conn := &fakeSessionConn{channels: []*fakeSessionChannel{pubCh}}
+		conn := newTestConn(nil, pubCh)
 		doubleSess := broker.NewSessionWithDial(broker.SessionConfig{
-			URI: testURI,
+			URI: testAMQPURI,
 		}, func(_ string) (broker.SessionConnForTest, error) {
 			return conn, nil
 		})
@@ -689,20 +627,243 @@ func TestSessionLifecycleAndReconnect(t *testing.T) {
 			t.Fatalf("Start after Stop = %v, want ErrUnavailable", err)
 		}
 	})
-}
 
-func waitUntil(t *testing.T, limit time.Duration, cond func() bool) {
-	t.Helper()
+	t.Run("connect closes partial resources on error", func(t *testing.T) {
+		t.Parallel()
 
-	deadline := time.Now().Add(limit)
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
+		wantErr := errors.New("boom")
+		cases := [...]struct {
+			setup   func() (*fakeSessionConn, []*fakeSessionChannel)
+			name    string
+			consume bool
+		}{
+			{
+				name: "publisher channel open error",
+				setup: func() (*fakeSessionConn, []*fakeSessionChannel) {
+					return new(fakeSessionConn{channelErr: wantErr}), nil
+				},
+			},
+			{
+				name: "publisher confirm error",
+				setup: func() (*fakeSessionConn, []*fakeSessionChannel) {
+					pub := newFakeSessionChannel()
+					pub.confirmErr = wantErr
 
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for condition")
+					return newTestConn(nil, pub), []*fakeSessionChannel{pub}
+				},
+			},
+			{
+				name:    "consumer qos error",
+				consume: true,
+				setup: func() (*fakeSessionConn, []*fakeSessionChannel) {
+					pub := newFakeSessionChannel()
+					sub := newFakeSessionChannel()
+					sub.qosErr = wantErr
+
+					return newTestConn(nil, pub, sub), []*fakeSessionChannel{pub, sub}
+				},
+			},
+			{
+				name:    "consumer consume error",
+				consume: true,
+				setup: func() (*fakeSessionConn, []*fakeSessionChannel) {
+					pub := newFakeSessionChannel()
+					sub := newFakeSessionChannel()
+					sub.consumeErr = wantErr
+
+					return newTestConn(nil, pub, sub), []*fakeSessionChannel{pub, sub}
+				},
+			},
 		}
 
-		<-ticker.C
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				conn, chs := tc.setup()
+				sess := broker.NewSessionWithDial(broker.SessionConfig{
+					URI:     testAMQPURI,
+					Consume: tc.consume,
+				}, func(_ string) (broker.SessionConnForTest, error) {
+					return conn, nil
+				})
+
+				err := sess.Start(t.Context())
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("Start() err = %v, want %v", err, wantErr)
+				}
+
+				if !conn.IsClosed() {
+					t.Fatal("expected connection to be closed on connect error")
+				}
+
+				for idx, ch := range chs {
+					if !ch.IsClosed() {
+						t.Fatalf("expected channel %d to be closed on connect error", idx)
+					}
+				}
+			})
+		}
+	})
+}
+
+func newTestConn(closeErr error, channels ...*fakeSessionChannel) *fakeSessionConn {
+	return new(fakeSessionConn{
+		channels: channels,
+		closeErr: closeErr,
+	})
+}
+
+func assertPreparedPublisher(t *testing.T, ch *fakeSessionChannel) {
+	t.Helper()
+
+	if !ch.confirmed || !ch.declared || len(ch.returns) != 1 {
+		t.Fatalf("publisher not prepared: confirmed=%v declared=%v returns=%d",
+			ch.confirmed, ch.declared, len(ch.returns))
+	}
+}
+
+func assertRecvDelivery(t *testing.T, ch <-chan amqp.Delivery, want string) {
+	t.Helper()
+
+	got, open := <-ch
+	if !open {
+		t.Fatalf("deliveries closed, want %q", want)
+	}
+
+	if string(got.Body) != want {
+		t.Fatalf("delivery = %q, want %q", got.Body, want)
+	}
+}
+
+func startBenchConsumerSession(b *testing.B) (*broker.Session, *fakeSessionChannel) {
+	b.Helper()
+
+	pub := newFakeSessionChannel()
+	sub := newFakeSessionChannel()
+	conn := newTestConn(amqp.ErrClosed, pub, sub)
+
+	sess := broker.NewSessionWithDial(broker.SessionConfig{
+		URI:     testAMQPURI,
+		Log:     zap.NewNop(),
+		Consume: true,
+	}, func(_ string) (broker.SessionConnForTest, error) {
+		return conn, nil
+	})
+
+	if err := sess.Start(b.Context()); err != nil {
+		b.Fatalf("Start: %v", err)
+	}
+	b.Cleanup(func() {
+		_ = sess.Stop(context.WithoutCancel(b.Context()))
+	})
+
+	return sess, sub
+}
+
+func BenchmarkNewSession(b *testing.B) {
+	log := zap.NewNop()
+
+	b.Run("publisher_only", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for b.Loop() {
+			sess := broker.NewSession(broker.SessionConfig{
+				URI: testAMQPURI,
+				Log: log,
+			})
+			if sess.Publisher() == nil {
+				b.Fatal("nil publisher")
+			}
+		}
+	})
+
+	b.Run("consumer", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for b.Loop() {
+			sess := broker.NewSession(broker.SessionConfig{
+				URI:     testAMQPURI,
+				Log:     log,
+				Consume: true,
+			})
+			if sess.Publisher() == nil {
+				b.Fatal("nil publisher")
+			}
+		}
+	})
+}
+
+func BenchmarkSessionHealthy(b *testing.B) {
+	sess, _ := startBenchConsumerSession(b)
+
+	b.Run("serial", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for b.Loop() {
+			if !sess.Healthy() {
+				b.Fatal("expected healthy")
+			}
+		}
+	})
+
+	b.Run("parallel", func(b *testing.B) {
+		b.ReportAllocs()
+
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if !sess.Healthy() {
+					b.Fatal("expected healthy")
+				}
+			}
+		})
+	})
+}
+
+func BenchmarkSessionPublishUnavailable(b *testing.B) {
+	sess := broker.NewSession(broker.SessionConfig{
+		URI: testAMQPURI,
+		Log: zap.NewNop(),
+	})
+	pub := sess.Publisher()
+	ctx := b.Context()
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		err := pub.PublishJob(ctx, broker.QueueJobs, testJobID)
+		if !errors.Is(err, broker.ErrUnavailable) {
+			b.Fatalf("err = %v, want ErrUnavailable", err)
+		}
+	}
+}
+
+func BenchmarkSessionDeliveriesForward(b *testing.B) {
+	sess, sub := startBenchConsumerSession(b)
+
+	out := sess.Deliveries()
+	msg := amqp.Delivery{Body: []byte("bench")}
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		sub.deliveries <- msg
+		<-out
+	}
+}
+
+func BenchmarkSessionStopUnstarted(b *testing.B) {
+	sess := broker.NewSession(broker.SessionConfig{
+		URI: testAMQPURI,
+		Log: zap.NewNop(),
+	})
+	ctx := b.Context()
+
+	b.ReportAllocs()
+
+	for b.Loop() {
+		if err := sess.Stop(ctx); err != nil {
+			b.Fatalf("Stop: %v", err)
+		}
 	}
 }

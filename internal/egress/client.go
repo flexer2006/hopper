@@ -120,7 +120,7 @@ func (c *Client) roundTrip(
 
 	req.URL.Host = pin.String()
 	req.Host = parsed.Host
-	req.Header.Set("Idempotency-Key", domain.OutboundIdempotencyKey(in.JobID, in.Cycle, in.Attempt))
+	req.Header.Set("Idempotency-Key", domain.IdempotencyKey(in.JobID, in.Cycle, in.Attempt))
 	req.Header.Set("Content-Type", "application/json")
 
 	client := new(http.Client{

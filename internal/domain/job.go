@@ -69,9 +69,9 @@ func NewJob(params NewParams) (*Job, error) {
 		return nil, ErrInvalidMaxAttempts
 	}
 
-	valErr := ValidateTarget(params.Target)
-	if valErr != nil {
-		return nil, valErr
+	err := ValidateTarget(params.Target)
+	if err != nil {
+		return nil, err
 	}
 
 	return new(Job{
@@ -88,12 +88,12 @@ func NewJob(params NewParams) (*Job, error) {
 	}), nil
 }
 
-func (j *Job) AttemptNumber() int { return j.AttemptsDone + 1 }
+func (j *Job) NextAttempt() int { return j.AttemptsDone + 1 }
 
-func (j *Job) AssertHTTPAllowed() error {
+func (j *Job) CheckHTTP() error {
 	switch j.Status {
 	case StatusRunning:
-		if j.HasSuccessFor(j.Cycle, j.AttemptNumber()) {
+		if j.HasSuccess(j.Cycle, j.NextAttempt()) {
 			return ErrSkipHTTP
 		}
 
@@ -105,10 +105,10 @@ func (j *Job) AssertHTTPAllowed() error {
 	}
 }
 
-func (j *Job) HasSuccessFor(cycle, attempt int) bool {
+func (j *Job) HasSuccess(cycle, attempt int) bool {
 	for i := range j.Attempts {
-		row := j.Attempts[i]
-		if row.Cycle == cycle && row.Number == attempt && row.Outcome == OutcomeSuccess {
+		att := j.Attempts[i]
+		if att.Cycle == cycle && att.Number == attempt && att.Outcome == OutcomeSuccess {
 			return true
 		}
 	}

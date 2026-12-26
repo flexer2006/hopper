@@ -3,7 +3,6 @@ package domain_test
 import (
 	"errors"
 	"net/http"
-	"strconv"
 	"testing"
 
 	"github.com/flexer2006/hopper/internal/domain"
@@ -14,86 +13,41 @@ func TestClassifyHTTP(t *testing.T) {
 
 	tests := [...]struct {
 		wantErr error
-		name    string
 		outcome domain.Outcome
 		class   domain.FailureClass
 		code    int
 	}{
-		{
-			name:    "informational 1xx terminal",
-			code:    199,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassTerminalHTTP,
-		},
-		{
-			name:    "continue 1xx",
-			code:    http.StatusContinue,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassTerminalHTTP,
-		},
-		{name: "200", code: http.StatusOK, outcome: domain.OutcomeSuccess},
-		{name: "299", code: 299, outcome: domain.OutcomeSuccess},
-		{
-			name:    "301",
-			code:    http.StatusMovedPermanently,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassTerminalHTTP,
-		},
-		{
-			name:    "404 AT-UC04-02",
-			code:    http.StatusNotFound,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassTerminalHTTP,
-		},
-		{
-			name:    "408 AT-UC03-03",
-			code:    http.StatusRequestTimeout,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassRetryable,
-		},
-		{
-			name:    "429 AT-UC03-03",
-			code:    http.StatusTooManyRequests,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassRetryable,
-		},
-		{
-			name:    "500",
-			code:    http.StatusInternalServerError,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassRetryable,
-		},
-		{
-			name:    "599",
-			code:    599,
-			outcome: domain.OutcomeFailure,
-			class:   domain.ClassRetryable,
-		},
-		{name: "99", code: 99, wantErr: domain.ErrInvalidHTTPStatus},
-		{name: "600", code: 600, wantErr: domain.ErrInvalidHTTPStatus},
+		{code: 99, wantErr: domain.ErrInvalidHTTPStatus},
+		{code: http.StatusContinue, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
+		{code: 199, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
+		{code: http.StatusOK, outcome: domain.OutcomeSuccess},
+		{code: 299, outcome: domain.OutcomeSuccess},
+		{code: http.StatusMovedPermanently, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
+		{code: http.StatusNotFound, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
+		{code: http.StatusRequestTimeout, outcome: domain.OutcomeFailure, class: domain.ClassRetryable},
+		{code: http.StatusTooManyRequests, outcome: domain.OutcomeFailure, class: domain.ClassRetryable},
+		{code: http.StatusInternalServerError, outcome: domain.OutcomeFailure, class: domain.ClassRetryable},
+		{code: 599, outcome: domain.OutcomeFailure, class: domain.ClassRetryable},
+		{code: 600, wantErr: domain.ErrInvalidHTTPStatus},
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			outcome, class, err := domain.ClassifyHTTP(tc.code)
-			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("ClassifyHTTP() err = %v, want %v", err, tc.wantErr)
-				}
-
-				return
+		outcome, class, err := domain.ClassifyHTTP(tc.code)
+		if tc.wantErr != nil {
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ClassifyHTTP(%d) err = %v, want %v", tc.code, err, tc.wantErr)
 			}
 
-			if err != nil {
-				t.Fatalf("ClassifyHTTP() unexpected err = %v", err)
-			}
+			continue
+		}
 
-			if outcome != tc.outcome || class != tc.class {
-				t.Fatalf("got (%s,%s), want (%s,%s)", outcome, class, tc.outcome, tc.class)
-			}
-		})
+		if err != nil {
+			t.Fatalf("ClassifyHTTP(%d) unexpected err = %v", tc.code, err)
+		}
+
+		if outcome != tc.outcome || class != tc.class {
+			t.Fatalf("ClassifyHTTP(%d) = (%s, %s), want (%s, %s)", tc.code, outcome, class, tc.outcome, tc.class)
+		}
 	}
 }
 
@@ -102,42 +56,37 @@ func TestClassifyLocal(t *testing.T) {
 
 	tests := [...]struct {
 		wantErr error
-		name    string
 		class   domain.FailureClass
 		kind    domain.LocalKind
 	}{
-		{name: "transport", kind: domain.LocalTransport, class: domain.ClassRetryable},
-		{name: "dns timeout", kind: domain.LocalDNSTimeout, class: domain.ClassRetryable},
-		{name: "servfail", kind: domain.LocalSERVFAIL, class: domain.ClassRetryable},
-		{name: "nxdomain", kind: domain.LocalNXDOMAIN, class: domain.ClassNonRetryableLocal},
-		{name: "ssrf", kind: domain.LocalSSRF, class: domain.ClassNonRetryableLocal},
-		{name: "invalid url", kind: domain.LocalInvalidURL, class: domain.ClassNonRetryableLocal},
-		{name: "malformed", kind: domain.LocalMalformedBody, class: domain.ClassNonRetryableLocal},
-		{name: "unspecified", kind: domain.LocalUnspecified, wantErr: domain.ErrInvalidLocalKind},
-		{name: "unknown", kind: domain.LocalKind(255), wantErr: domain.ErrInvalidLocalKind},
+		{kind: domain.LocalTransport, class: domain.ClassRetryable},
+		{kind: domain.LocalDNSTimeout, class: domain.ClassRetryable},
+		{kind: domain.LocalSERVFAIL, class: domain.ClassRetryable},
+		{kind: domain.LocalNXDOMAIN, class: domain.ClassNonRetryableLocal},
+		{kind: domain.LocalSSRF, class: domain.ClassNonRetryableLocal},
+		{kind: domain.LocalInvalidURL, class: domain.ClassNonRetryableLocal},
+		{kind: domain.LocalMalformedBody, class: domain.ClassNonRetryableLocal},
+		{kind: domain.LocalUnspecified, wantErr: domain.ErrInvalidLocalKind},
+		{kind: domain.LocalKind(255), wantErr: domain.ErrInvalidLocalKind},
 	}
 
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			class, err := domain.ClassifyLocal(tc.kind)
-			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("ClassifyLocal() err = %v, want %v", err, tc.wantErr)
-				}
-
-				return
+		class, err := domain.ClassifyLocal(tc.kind)
+		if tc.wantErr != nil {
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ClassifyLocal(%d) err = %v, want %v", tc.kind, err, tc.wantErr)
 			}
 
-			if err != nil {
-				t.Fatalf("ClassifyLocal() unexpected err = %v", err)
-			}
+			continue
+		}
 
-			if class != tc.class {
-				t.Fatalf("class = %s, want %s", class, tc.class)
-			}
-		})
+		if err != nil {
+			t.Fatalf("ClassifyLocal(%d) unexpected err = %v", tc.kind, err)
+		}
+
+		if class != tc.class {
+			t.Fatalf("ClassifyLocal(%d) = %s, want %s", tc.kind, class, tc.class)
+		}
 	}
 }
 
@@ -147,20 +96,18 @@ func TestBackoffAndDelayQueue(t *testing.T) {
 	t.Run("seconds", func(t *testing.T) {
 		t.Parallel()
 
-		want := map[int]int{0: 1, 1: 2, 2: 4, 3: 8, 4: 16, 5: 32, 6: 60, 7: 60}
-		for n, seconds := range want {
-			got, err := domain.BackoffSeconds(n)
+		for attempts, want := range [...]int{1, 2, 4, 8, 16, 32, 60, 60} {
+			got, err := domain.BackoffSeconds(attempts)
 			if err != nil {
-				t.Fatalf("BackoffSeconds(%d) err = %v", n, err)
+				t.Fatalf("BackoffSeconds(%d) err = %v", attempts, err)
 			}
 
-			if got != seconds {
-				t.Fatalf("BackoffSeconds(%d) = %d, want %d", n, got, seconds)
+			if got != want {
+				t.Fatalf("BackoffSeconds(%d) = %d, want %d", attempts, got, want)
 			}
 		}
 
-		_, err := domain.BackoffSeconds(-1)
-		if !errors.Is(err, domain.ErrInvalidBackoff) {
+		if _, err := domain.BackoffSeconds(-1); !errors.Is(err, domain.ErrInvalidBackoff) {
 			t.Fatalf("BackoffSeconds(-1) err = %v, want ErrInvalidBackoff", err)
 		}
 	})
@@ -168,30 +115,40 @@ func TestBackoffAndDelayQueue(t *testing.T) {
 	t.Run("queues", func(t *testing.T) {
 		t.Parallel()
 
-		for _, seconds := range [...]int{1, 2, 4, 8, 16, 32, 60} {
-			queue, err := domain.DelayQueue(seconds)
+		wantBuckets := [...]int{1, 2, 4, 8, 16, 32, 60}
+		wantQueues := [...]string{
+			"jobs.delay.1s",
+			"jobs.delay.2s",
+			"jobs.delay.4s",
+			"jobs.delay.8s",
+			"jobs.delay.16s",
+			"jobs.delay.32s",
+			"jobs.delay.60s",
+		}
+
+		if got := domain.DelayBuckets(); got != wantBuckets {
+			t.Fatalf("DelayBuckets() = %v, want %v", got, wantBuckets)
+		}
+
+		if got := domain.DelayQueues(); got != wantQueues {
+			t.Fatalf("DelayQueues() = %v, want %v", got, wantQueues)
+		}
+
+		for idx, seconds := range wantBuckets {
+			got, err := domain.DelayQueue(seconds)
 			if err != nil {
 				t.Fatalf("DelayQueue(%d) err = %v", seconds, err)
 			}
 
-			want := "jobs.delay." + strconv.Itoa(seconds) + "s"
-			if queue != want {
-				t.Fatalf("DelayQueue(%d) = %s, want %s", seconds, queue, want)
+			if got != wantQueues[idx] {
+				t.Fatalf("DelayQueue(%d) = %s, want %s", seconds, got, wantQueues[idx])
 			}
 		}
 
 		for _, seconds := range [...]int{0, 3, 64} {
-			_, err := domain.DelayQueue(seconds)
-			if !errors.Is(err, domain.ErrInvalidBackoff) {
+			if _, err := domain.DelayQueue(seconds); !errors.Is(err, domain.ErrInvalidBackoff) {
 				t.Fatalf("DelayQueue(%d) err = %v, want ErrInvalidBackoff", seconds, err)
 			}
-		}
-
-		buckets := domain.DelayBuckets()
-		queues := domain.DelayQueues()
-		if len(buckets) != 7 || len(queues) != len(buckets) || queues[0] != "jobs.delay.1s" ||
-			queues[6] != "jobs.delay.60s" {
-			t.Fatalf("DelayBuckets/DelayQueues = (%v, %v)", buckets, queues)
 		}
 	})
 }

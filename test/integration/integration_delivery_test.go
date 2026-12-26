@@ -119,7 +119,7 @@ func (h *localWebhookHTTP) Post(ctx context.Context, req deliver.HTTPRequest) (d
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Idempotency-Key", domain.OutboundIdempotencyKey(req.JobID, req.Cycle, req.Attempt))
+	httpReq.Header.Set("Idempotency-Key", domain.IdempotencyKey(req.JobID, req.Cycle, req.Attempt))
 
 	resp, err := h.client.Do(httpReq)
 	if err != nil {

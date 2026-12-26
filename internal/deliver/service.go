@@ -120,7 +120,7 @@ func (s *Service) Deliver(ctx context.Context, id string) (Result, error) {
 		)
 	}
 
-	skipErr := job.AssertHTTPAllowed()
+	skipErr := job.CheckHTTP()
 	if errors.Is(skipErr, domain.ErrSkipHTTP) {
 		return Result{Outcome: outcomeSkipHTTP, Cycle: out.Cycle, Attempt: out.Attempt, Skipped: true}, nil
 	}

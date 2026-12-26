@@ -2,12 +2,16 @@ package domain
 
 import (
 	"fmt"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
+
+type addr struct {
+	host string
+	port string
+}
 
 const (
 	MaxTargetRunes = 2048
@@ -35,8 +39,7 @@ func ParseTarget(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: not absolute", ErrInvalidTarget)
 	}
 
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != schemeHTTP && scheme != schemeHTTPS {
+	if parsed.Scheme != schemeHTTP && parsed.Scheme != schemeHTTPS {
 		return nil, fmt.Errorf("%w: scheme", ErrInvalidTarget)
 	}
 
@@ -48,44 +51,67 @@ func ParseTarget(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: opaque", ErrInvalidTarget)
 	}
 
-	if parsed.Host == "" || strings.HasSuffix(parsed.Host, ":") {
-		return nil, fmt.Errorf("%w: host", ErrInvalidTarget)
-	}
-
-	hostErr := validateHostPort(parsed)
-	if hostErr != nil {
-		return nil, hostErr
+	err = checkHost(parsed.Host)
+	if err != nil {
+		return nil, err
 	}
 
 	return parsed, nil
 }
 
-func validateHostPort(parsed *url.URL) error {
-	hostname := parsed.Hostname()
-	if hostname == "" {
+func checkHost(host string) error {
+	if host == "" {
 		return fmt.Errorf("%w: host", ErrInvalidTarget)
 	}
 
-	ip, ipErr := netip.ParseAddr(hostname)
-	if ipErr == nil && ip.Zone() != "" {
+	target, ok := splitHostPort(host)
+	if !ok || target.host == "" {
+		return fmt.Errorf("%w: host", ErrInvalidTarget)
+	}
+
+	if strings.IndexByte(target.host, '%') >= 0 {
 		return fmt.Errorf("%w: zone", ErrInvalidTarget)
 	}
 
-	if strings.Contains(hostname, "%") {
-		return fmt.Errorf("%w: zone", ErrInvalidTarget)
-	}
-
-	if port := parsed.Port(); port != "" {
-		num, portErr := strconv.ParseUint(port, 10, portBits)
-		if portErr != nil {
-			return fmt.Errorf("%w: port", ErrInvalidTarget)
-		}
-		if num == 0 {
+	if target.port != "" {
+		num, err := strconv.ParseUint(target.port, 10, portBits)
+		if err != nil || num == 0 {
 			return fmt.Errorf("%w: port", ErrInvalidTarget)
 		}
 	}
 
 	return nil
+}
+
+func splitHostPort(host string) (addr, bool) {
+	if host[0] == '[' {
+		end := strings.IndexByte(host, ']')
+		if end < 0 {
+			return addr{}, false
+		}
+
+		rest := host[end+1:]
+		if rest == "" {
+			return addr{host: host[1:end]}, true
+		}
+
+		if rest[0] != ':' || len(rest) == 1 {
+			return addr{}, false
+		}
+
+		return addr{host: host[1:end], port: rest[1:]}, true
+	}
+
+	colon := strings.LastIndexByte(host, ':')
+	if colon < 0 {
+		return addr{host: host}, true
+	}
+
+	if colon == len(host)-1 {
+		return addr{}, false
+	}
+
+	return addr{host: host[:colon], port: host[colon+1:]}, true
 }
 
 func ValidateTarget(raw string) error {

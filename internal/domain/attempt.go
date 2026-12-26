@@ -20,10 +20,10 @@ func (a *Attempt) Validate() error {
 		return ErrInvalidAttempt
 	}
 
-	return a.validateForAppend()
+	return a.check()
 }
 
-func (a *Attempt) validateForAppend() error {
+func (a *Attempt) check() error {
 	if a.DurationMS < 0 {
 		return ErrInvalidAttempt
 	}

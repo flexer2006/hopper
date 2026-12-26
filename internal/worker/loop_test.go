@@ -162,7 +162,7 @@ func (s *seqHTTP) Post(_ context.Context, _ deliver.HTTPRequest) (deliver.HTTPRe
 
 func (r *recordKeyHTTP) Post(_ context.Context, req deliver.HTTPRequest) (deliver.HTTPResult, error) {
 	r.mu.Lock()
-	r.keys = append(r.keys, domain.OutboundIdempotencyKey(req.JobID, req.Cycle, req.Attempt))
+	r.keys = append(r.keys, domain.IdempotencyKey(req.JobID, req.Cycle, req.Attempt))
 	r.mu.Unlock()
 
 	return deliver.HTTPResult{StatusCode: http.StatusOK}, nil

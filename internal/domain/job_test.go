@@ -151,15 +151,15 @@ func TestNewJobDefaultsAndRejects(t *testing.T) {
 	}
 }
 
-func TestAssertHTTPAllowed(t *testing.T) {
+func TestCheckHTTP(t *testing.T) {
 	t.Parallel()
 
 	t.Run("running ok", func(t *testing.T) {
 		t.Parallel()
 
 		job := mustRunning(t, 2)
-		if err := job.AssertHTTPAllowed(); err != nil {
-			t.Fatalf("AssertHTTPAllowed() err = %v", err)
+		if err := job.CheckHTTP(); err != nil {
+			t.Fatalf("CheckHTTP() err = %v", err)
 		}
 	})
 
@@ -169,12 +169,12 @@ func TestAssertHTTPAllowed(t *testing.T) {
 		job := mustRunning(t, 2)
 		job.Attempts = []domain.Attempt{{
 			Cycle:      job.Cycle,
-			Number:     job.AttemptNumber(),
+			Number:     job.NextAttempt(),
 			Outcome:    domain.OutcomeSuccess,
 			StatusCode: http.StatusOK,
 		}}
-		if err := job.AssertHTTPAllowed(); !errors.Is(err, domain.ErrSkipHTTP) {
-			t.Fatalf("AssertHTTPAllowed() err = %v, want ErrSkipHTTP", err)
+		if err := job.CheckHTTP(); !errors.Is(err, domain.ErrSkipHTTP) {
+			t.Fatalf("CheckHTTP() err = %v, want ErrSkipHTTP", err)
 		}
 	})
 
@@ -189,8 +189,8 @@ func TestAssertHTTPAllowed(t *testing.T) {
 			StatusCode: http.StatusOK,
 		}}
 		job.Cycle = 1
-		if err := job.AssertHTTPAllowed(); err != nil {
-			t.Fatalf("AssertHTTPAllowed() after cycle bump err = %v", err)
+		if err := job.CheckHTTP(); err != nil {
+			t.Fatalf("CheckHTTP() after cycle bump err = %v", err)
 		}
 	})
 
@@ -201,7 +201,7 @@ func TestAssertHTTPAllowed(t *testing.T) {
 		statuses := [...]domain.Status{domain.StatusQueued, domain.StatusSucceeded, domain.StatusDead}
 		for _, status := range statuses {
 			job.Status = status
-			if err := job.AssertHTTPAllowed(); !errors.Is(err, domain.ErrHTTPForbidden) {
+			if err := job.CheckHTTP(); !errors.Is(err, domain.ErrHTTPForbidden) {
 				t.Fatalf("status %s err = %v, want ErrHTTPForbidden", status, err)
 			}
 		}
@@ -212,13 +212,13 @@ func TestAssertHTTPAllowed(t *testing.T) {
 
 		job := mustQueued(t, 1)
 		job.Status = "retry_wait"
-		if err := job.AssertHTTPAllowed(); !errors.Is(err, domain.ErrIllegalTransition) {
-			t.Fatalf("AssertHTTPAllowed() err = %v, want ErrIllegalTransition", err)
+		if err := job.CheckHTTP(); !errors.Is(err, domain.ErrIllegalTransition) {
+			t.Fatalf("CheckHTTP() err = %v, want ErrIllegalTransition", err)
 		}
 	})
 }
 
-func TestHasSuccessForMiss(t *testing.T) {
+func TestHasSuccessMiss(t *testing.T) {
 	t.Parallel()
 
 	job := mustQueued(t, 1)
@@ -228,12 +228,12 @@ func TestHasSuccessForMiss(t *testing.T) {
 		Outcome:    domain.OutcomeFailure,
 		StatusCode: http.StatusNotFound,
 	}}
-	if job.HasSuccessFor(0, 1) {
-		t.Fatal("HasSuccessFor() true for failure row")
+	if job.HasSuccess(0, 1) {
+		t.Fatal("HasSuccess() true for failure row")
 	}
 
-	if job.HasSuccessFor(1, 1) {
-		t.Fatal("HasSuccessFor() true for other cycle")
+	if job.HasSuccess(1, 1) {
+		t.Fatal("HasSuccess() true for other cycle")
 	}
 }
 
@@ -257,8 +257,8 @@ func TestRecordSuccess(t *testing.T) {
 			t.Fatalf("attempts done=%d len=%d", job.AttemptsDone, len(job.Attempts))
 		}
 
-		if !job.HasSuccessFor(0, 1) {
-			t.Fatal("HasSuccessFor(0,1) = false")
+		if !job.HasSuccess(0, 1) {
+			t.Fatal("HasSuccess(0,1) = false")
 		}
 	})
 

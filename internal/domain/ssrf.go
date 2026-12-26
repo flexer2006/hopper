@@ -47,8 +47,8 @@ func AdmitTarget(raw string) (*url.URL, error) {
 		return nil, err
 	}
 
-	ip, ipErr := netip.ParseAddr(parsed.Hostname())
-	if ipErr != nil {
+	ip, err := netip.ParseAddr(parsed.Hostname())
+	if err != nil {
 		return parsed, nil //nolint:nilerr // hostname is not a literal IP; DNS SSRF is egress
 	}
 

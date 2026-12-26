@@ -384,7 +384,7 @@ func TestPostSuccessPinsAndHeaders(t *testing.T) {
 		t.Fatalf("Host = %q", gotHost)
 	}
 
-	if gotKey != domain.OutboundIdempotencyKey(testJobID, 2, 3) {
+	if gotKey != domain.IdempotencyKey(testJobID, 2, 3) {
 		t.Fatalf("Idempotency-Key = %q", gotKey)
 	}
 

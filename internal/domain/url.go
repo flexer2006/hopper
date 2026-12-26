@@ -85,21 +85,16 @@ func checkHost(host string) error {
 
 func splitHostPort(host string) (addr, bool) {
 	if host[0] == '[' {
-		end := strings.IndexByte(host, ']')
-		if end < 0 {
-			return addr{}, false
-		}
-
-		rest := host[end+1:]
+		inner, rest, _ := strings.Cut(host[1:], "]")
 		if rest == "" {
-			return addr{host: host[1:end]}, true
+			return addr{host: inner}, true
 		}
 
-		if rest[0] != ':' || len(rest) == 1 {
+		if len(rest) == 1 || rest[0] != ':' {
 			return addr{}, false
 		}
 
-		return addr{host: host[1:end], port: rest[1:]}, true
+		return addr{host: inner, port: rest[1:]}, true
 	}
 
 	colon := strings.LastIndexByte(host, ':')

@@ -248,6 +248,10 @@ func TestRelayFutureRetryPublishesDelayQueue(t *testing.T) {
 	if len(pending) != 0 {
 		t.Fatalf("pending after delay publish = %+v err=%v, want empty", pending, err)
 	}
+
+	if markErr := st.MarkPublished(t.Context(), testJobID, 2); markErr != nil {
+		t.Fatalf("expected generation 2 already published, err=%v", markErr)
+	}
 }
 
 func TestRelayHealsDuePublished(t *testing.T) {
@@ -444,84 +448,28 @@ func TestRelayPublishImmediate(t *testing.T) {
 	}
 }
 
-func TestNewRelayDefaults(t *testing.T) {
+func TestRelayClampLimit(t *testing.T) {
 	t.Parallel()
 
-	if dispatch.DefaultLeaseScanInterval != 5*time.Second {
-		t.Fatalf("DefaultLeaseScanInterval = %s, want 5s", dispatch.DefaultLeaseScanInterval)
-	}
+	for _, tc := range [...]struct {
+		in   int
+		want int
+	}{
+		{in: 0, want: dispatch.DefaultLimit},
+		{in: -5, want: dispatch.DefaultLimit},
+		{in: 12, want: 12},
+		{in: 256, want: 256},
+		{in: 4096, want: 256},
+	} {
+		jobs := &stubJobs{}
+		rel := dispatch.NewRelay(jobs, new(recPub), dispatch.Config{Limit: tc.in}, nil)
+		if err := rel.TickPending(t.Context()); err != nil {
+			t.Fatalf("TickPending(limit=%d) err = %v", tc.in, err)
+		}
 
-	rel := dispatch.NewRelay(persistmem.New(newClock().Now, time.Second), new(recPub), dispatch.Config{}, nil)
-	if rel == nil {
-		t.Fatal("NewRelay nil")
-	}
-}
-
-func TestRelayTickPublishesNotDueRetryToDelayQueue(t *testing.T) {
-	t.Parallel()
-
-	st, _, claimed := claimedJob(t)
-
-	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
-		ID:           testJobID,
-		FenceToken:   claimed.FenceToken,
-		Queue:        "jobs.delay.60s",
-		Status:       domain.StatusQueued,
-		DelaySeconds: 60,
-		AttemptsDone: 1,
-		Cycle:        claimed.Cycle,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	pub := new(recPub)
-	rel := newRelay(t, st, pub)
-	err = rel.TickPending(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	hit := pub.last()
-	if hit.n != 1 || hit.queue != "jobs.delay.60s" {
-		t.Fatalf("not-due retry publish = %+v, want jobs.delay.60s", hit)
-	}
-
-	if markErr := st.MarkPublished(t.Context(), testJobID, 2); markErr != nil {
-		t.Fatalf("expected generation 2 already published, err=%v", markErr)
-	}
-}
-
-func TestRelayTickPromotesDueRetry(t *testing.T) {
-	t.Parallel()
-
-	st, clk, claimed := claimedJob(t)
-
-	_, err := st.CommitOutcome(t.Context(), deliver.OutcomeIn{
-		ID:           testJobID,
-		FenceToken:   claimed.FenceToken,
-		Queue:        "jobs.delay.1s",
-		Status:       domain.StatusQueued,
-		DelaySeconds: 1,
-		AttemptsDone: 1,
-		Cycle:        claimed.Cycle,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	clk.Add(2 * time.Second)
-
-	pub := new(recPub)
-	rel := newRelay(t, st, pub)
-	err = rel.TickPending(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	hit := pub.last()
-	if hit.n != 1 || hit.queue != "jobs" {
-		t.Fatalf("due retry publish = %+v", hit)
+		if got := jobs.lastLimit(); got != tc.want {
+			t.Fatalf("limit=%d passed %d to ListPending, want %d", tc.in, got, tc.want)
+		}
 	}
 }
 

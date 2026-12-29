@@ -189,4 +189,29 @@ func TestReplayConfirmFailAndInvalid(t *testing.T) {
 	if got.Accepted {
 		t.Fatalf("nack replay = %+v %v", got, err)
 	}
+
+	claimed, err = st.Claim(t.Context(), deliver.ClaimIn{ID: "aaaaaaaaaaaaaaaaaaaaaaaa", WorkerID: "w"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = st.CommitOutcome(t.Context(), deliver.OutcomeIn{
+		ID:           "aaaaaaaaaaaaaaaaaaaaaaaa",
+		FenceToken:   claimed.FenceToken,
+		Status:       domain.StatusDead,
+		AttemptsDone: 1,
+		Cycle:        claimed.Cycle,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nilPubSvc := replay.NewService(st, nil)
+	got, err = nilPubSvc.Replay(t.Context(), replay.Request{ID: "aaaaaaaaaaaaaaaaaaaaaaaa"})
+	if err != nil {
+		t.Fatalf("nil pub unexpected error: %v", err)
+	}
+	if got.Accepted || got.Status != domain.StatusQueued {
+		t.Fatalf("nil pub replay = %+v, want Accepted=false Status=queued", got)
+	}
 }

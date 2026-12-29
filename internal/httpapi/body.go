@@ -13,11 +13,57 @@ const (
 	defaultMaxPayloadBytes = 262144
 	defaultJSONMaxDepth    = 64
 	bodyCapSlack           = 1
+	maxPreallocBody        = 64 << 10
+	bodyGrowFactor         = 2
 )
 
 var errBodyTooLarge = errors.New("request body too large")
 
-func readCapped(body io.Reader, limit int) ([]byte, error) {
+func readCapped(body io.Reader, limit int, contentLength int64) ([]byte, error) {
+	if contentLength > int64(limit) {
+		return nil, errBodyTooLarge
+	}
+
+	if contentLength <= 0 {
+		return readCappedUnknown(body, limit)
+	}
+
+	target := limit + bodyCapSlack
+	initCap := min(int(contentLength)+bodyCapSlack, maxPreallocBody, target)
+	buf := make([]byte, 0, initCap)
+
+	for {
+		if len(buf) == cap(buf) {
+			if len(buf) > limit {
+				return nil, errBodyTooLarge
+			}
+
+			nextCap := min(cap(buf)*bodyGrowFactor, target)
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+
+		n, err := body.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+
+			return nil, fmt.Errorf("read body: %w", err)
+		}
+	}
+
+	if len(buf) > limit {
+		return nil, errBodyTooLarge
+	}
+
+	return buf, nil
+}
+
+func readCappedUnknown(body io.Reader, limit int) ([]byte, error) {
 	limited := io.LimitReader(body, int64(limit)+bodyCapSlack)
 
 	raw, err := io.ReadAll(limited)

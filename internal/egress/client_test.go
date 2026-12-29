@@ -2,6 +2,7 @@ package egress_test
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -114,6 +115,9 @@ func TestPostBlocksDeniedTargetsWithoutDial(t *testing.T) {
 	}{
 		{name: "loopback", url: "http://127.0.0.1/"},
 		{name: "metadata", url: "http://169.254.169.254/latest/meta-data"},
+		{name: "mapped_loopback", url: "http://[::ffff:127.0.0.1]/"},
+		{name: "cgnat", url: "http://100.64.0.1/"},
+		{name: "benchmark", url: "http://198.18.1.1/"},
 	}
 
 	for _, tc := range cases {
@@ -132,27 +136,6 @@ func TestPostBlocksDeniedTargetsWithoutDial(t *testing.T) {
 				t.Fatalf("dials = %d", dials.Load())
 			}
 		})
-	}
-}
-
-func TestPostBlocksMappedLoopback(t *testing.T) {
-	t.Parallel()
-
-	_, err := egress.NewWithLimits(0, 0).Post(t.Context(), testReq("http://[::ffff:127.0.0.1]/"))
-	if !errors.Is(err, egress.ErrBlocked) {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-func TestPostBlocksCGNATAndBenchmark(t *testing.T) {
-	t.Parallel()
-
-	c := egress.NewWithLimits(0, 0)
-	for _, raw := range [...]string{"http://100.64.0.1/", "http://198.18.1.1/"} {
-		_, err := c.Post(t.Context(), testReq(raw))
-		if !errors.Is(err, egress.ErrBlocked) {
-			t.Fatalf("%s err = %v", raw, err)
-		}
 	}
 }
 
@@ -491,6 +474,31 @@ func TestPostBodyLimitPreservesStatus(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("exact_limit_not_truncated", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+
+			if _, err := w.Write([]byte(strings.Repeat("a", 1<<20))); err != nil {
+				t.Errorf("write: %v", err)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		var dials atomic.Int32
+		c := pinClient(t, srv, fixtureAddr(), &dials)
+
+		res, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+
+		if res.BodyErr != nil || res.Truncated || res.BytesRead != 1<<20 || res.StatusCode != http.StatusOK {
+			t.Fatalf("res = %+v, want StatusCode=200 BytesRead=1MiB Truncated=false BodyErr=nil", res)
+		}
+	})
 }
 
 func TestPostMidBodyReadErrorPreservesStatus(t *testing.T) {
@@ -605,18 +613,8 @@ func TestPostTLSSNI(t *testing.T) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 
-	roots := x509.NewCertPool()
-	roots.AddCert(srv.Certificate())
-
-	ip := fixtureAddr()
 	var dials atomic.Int32
-	c := egress.NewHarness(
-		func(_ context.Context, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{ip}, nil
-		},
-		pinDialTo(t, srv, ip, "443", &dials),
-		roots,
-	)
+	c := pinTLSClient(t, srv, fixtureAddr(), &dials)
 
 	_, err := c.Post(t.Context(), testReq("https://"+fixtureHost+"/"))
 	if err != nil {
@@ -635,24 +633,64 @@ func TestPostTLSSNI(t *testing.T) {
 func TestPostHTTP1Only(t *testing.T) {
 	t.Parallel()
 
-	var proto string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proto = r.Proto
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(srv.Close)
+	t.Run("plaintext", func(t *testing.T) {
+		t.Parallel()
 
-	var dials atomic.Int32
-	c := pinClient(t, srv, fixtureAddr(), &dials)
+		var proto string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proto = r.Proto
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(srv.Close)
 
-	_, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
-	if err != nil {
-		t.Fatal(err)
-	}
+		var dials atomic.Int32
+		c := pinClient(t, srv, fixtureAddr(), &dials)
 
-	if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
-		t.Fatalf("proto = %q, HTTP/2 enabled?", proto)
-	}
+		_, err := c.Post(t.Context(), testReq("http://"+fixtureHost+"/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
+			t.Fatalf("proto = %q, HTTP/2 enabled?", proto)
+		}
+	})
+
+	t.Run("tls_disables_h2_alpn", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			proto      string
+			negotiated string
+		)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proto = r.Proto
+			if r.TLS != nil {
+				negotiated = r.TLS.NegotiatedProtocol
+			}
+
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		srv.EnableHTTP2 = true
+		srv.TLS = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"h2", "http/1.1"},
+		}
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		var dials atomic.Int32
+		c := pinTLSClient(t, srv, fixtureAddr(), &dials)
+
+		_, err := c.Post(t.Context(), testReq("https://"+fixtureHost+"/"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if negotiated == "h2" || (proto != "HTTP/1.0" && proto != "HTTP/1.1") {
+			t.Fatalf("negotiated=%q proto=%q, HTTP/2 must be disabled on egress", negotiated, proto)
+		}
+	})
 }
 
 func TestPostDoesNotUseHTTPProxy(t *testing.T) {
@@ -696,12 +734,6 @@ func TestPostDefaultLookupLocalhostBlocked(t *testing.T) {
 	t.Logf("localhost lookup err (default resolver exercised): %v", err)
 }
 
-func TestNewWithLimitsIsHTTP(t *testing.T) {
-	t.Parallel()
-
-	var _ deliver.HTTP = egress.NewWithLimits(0, 0)
-}
-
 func pinClient(t *testing.T, srv *httptest.Server, ip netip.Addr, dials *atomic.Int32) *egress.Client {
 	t.Helper()
 
@@ -711,6 +743,21 @@ func pinClient(t *testing.T, srv *httptest.Server, ip netip.Addr, dials *atomic.
 		},
 		pinDialTo(t, srv, ip, "80", dials),
 		nil,
+	)
+}
+
+func pinTLSClient(t *testing.T, srv *httptest.Server, ip netip.Addr, dials *atomic.Int32) *egress.Client {
+	t.Helper()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	return egress.NewHarness(
+		func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{ip}, nil
+		},
+		pinDialTo(t, srv, ip, "443", dials),
+		roots,
 	)
 }
 

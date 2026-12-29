@@ -26,8 +26,7 @@ var publicDenylist = [...]string{
 }
 
 func TestLiveATUC1101Healthz(t *testing.T) {
-	cfg := requireCompose(t)
-	_ = cfg
+	_ = requireCompose(t)
 
 	res, err := apiRequest(t.Context(), http.MethodGet, healthzPath, "", "", nil)
 	if err != nil {
@@ -69,7 +68,16 @@ func TestLiveATGET01PublicShape(t *testing.T) {
 
 	idem := fmt.Sprintf("int-get-%d", time.Now().UnixNano())
 	id := postAcceptedJob(t, cfg, idem)
-	assertPublicJobShape(t, cfg, id)
+	job := assertPublicJobShape(t, cfg, id)
+
+	for _, reqField := range [...]string{
+		"status", "type", "payload", "attempts", "cycle",
+		"attempts_done", "max_attempts", "created_at", "updated_at",
+	} {
+		if _, exists := job[reqField]; !exists {
+			t.Fatalf("public GET missing required field %q", reqField)
+		}
+	}
 }
 
 func TestLiveATIDEM04SameKeySameID(t *testing.T) {
@@ -244,7 +252,7 @@ func TestLiveATLIST01DeadList(t *testing.T) {
 	}
 }
 
-func assertPublicJobShape(t *testing.T, cfg labConfig, id string) {
+func assertPublicJobShape(t *testing.T, cfg labConfig, id string) map[string]any {
 	t.Helper()
 
 	res, err := apiRequest(t.Context(), http.MethodGet, "/v1/jobs/"+id, cfg.APIToken, "", nil)
@@ -278,6 +286,8 @@ func assertPublicJobShape(t *testing.T, cfg labConfig, id string) {
 	if !ok || !strings.HasPrefix(target, "https://") {
 		t.Fatalf("target = %v", job["target"])
 	}
+
+	return job
 }
 
 func TestLiveATRELAY01PendingPublished(t *testing.T) {

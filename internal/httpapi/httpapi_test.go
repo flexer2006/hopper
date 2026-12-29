@@ -1206,17 +1206,117 @@ func TestCreateJobBodyTooLarge413(t *testing.T) {
 		Now:             clk.Now,
 		Enqueue:         enqueue.NewService(st, rel),
 		Token:           testutil.ValidToken(),
-		MaxRequestBytes: 64,
+		MaxRequestBytes: len(createJSON),
 		MaxPayloadBytes: 256,
 		JSONMaxDepth:    8,
 		RateLimitRPM:    1000,
 		RateLimitBurst:  100,
 	})
 
-	res := doReq(t, h, http.MethodPost, "/v1/jobs", testutil.ValidToken(), idemKey, createJSON)
+	exact := doReq(t, h, http.MethodPost, "/v1/jobs", testutil.ValidToken(), "exact-body", createJSON)
+	closeBody(t, exact)
+	if exact.StatusCode != http.StatusAccepted {
+		t.Fatalf("exact body cap status=%d, want 202", exact.StatusCode)
+	}
+
+	over := doReq(t, h, http.MethodPost, "/v1/jobs", testutil.ValidToken(), "over-body", createJSON+" ")
+	got := decodeErr(t, over)
+	if over.StatusCode != http.StatusRequestEntityTooLarge || got.Code != "payload_too_large" {
+		t.Fatalf("body cap status=%d body=%+v (AT-UC10-03)", over.StatusCode, got)
+	}
+
+	chunkedReq := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"/v1/jobs",
+		io.NopCloser(strings.NewReader(createJSON+" ")),
+	)
+	chunkedReq.ContentLength = -1
+	chunkedReq.Header.Set("Authorization", "Bearer "+testutil.ValidToken())
+	chunkedReq.Header.Set("Idempotency-Key", "chunked-over")
+	chunkedReq.Header.Set("Content-Type", "application/json")
+	chunkedRec := httptest.NewRecorder()
+	h.ServeHTTP(chunkedRec, chunkedReq)
+	chunkedGot := decodeErr(t, chunkedRec.Result())
+	if chunkedRec.Code != http.StatusRequestEntityTooLarge || chunkedGot.Code != "payload_too_large" {
+		t.Fatalf("chunked over cap status=%d body=%+v", chunkedRec.Code, chunkedGot)
+	}
+
+	lyingReq := httptest.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		"/v1/jobs",
+		io.NopCloser(strings.NewReader(createJSON+" ")),
+	)
+	lyingReq.ContentLength = 10
+	lyingReq.Header.Set("Authorization", "Bearer "+testutil.ValidToken())
+	lyingReq.Header.Set("Idempotency-Key", "lying-len")
+	lyingReq.Header.Set("Content-Type", "application/json")
+	lyingRec := httptest.NewRecorder()
+	h.ServeHTTP(lyingRec, lyingReq)
+	lyingGot := decodeErr(t, lyingRec.Result())
+	if lyingRec.Code != http.StatusRequestEntityTooLarge || lyingGot.Code != "payload_too_large" {
+		t.Fatalf("lying Content-Length over cap status=%d body=%+v", lyingRec.Code, lyingGot)
+	}
+}
+
+func TestReadCappedBoundedPreallocAndGrowth(t *testing.T) {
+	t.Parallel()
+
+	const (
+		limit       = 512 << 10
+		maxPrealloc = 64 << 10
+	)
+
+	short := strings.Repeat("a", 16)
+	got, err := httpapi.ReadCapped(strings.NewReader(short), limit, limit)
+	if err != nil {
+		t.Fatalf("lying-large ReadCapped() err = %v", err)
+	}
+	if string(got) != short {
+		t.Fatalf("lying-large ReadCapped() len = %d, want %d", len(got), len(short))
+	}
+	if cap(got) > maxPrealloc {
+		t.Fatalf("lying-large ReadCapped() cap = %d, want <= %d", cap(got), maxPrealloc)
+	}
+
+	modest := strings.Repeat("b", 30)
+	got, err = httpapi.ReadCapped(strings.NewReader(modest), limit, 10)
+	if err != nil {
+		t.Fatalf("lying-small ReadCapped() err = %v", err)
+	}
+	if string(got) != modest {
+		t.Fatalf("lying-small ReadCapped() len = %d, want %d", len(got), len(modest))
+	}
+	if cap(got) > 1024 {
+		t.Fatalf("lying-small ReadCapped() cap = %d, want <= 1024 (geometric growth)", cap(got))
+	}
+
+	if _, err = httpapi.ReadCapped(strings.NewReader(strings.Repeat("x", limit+1)), limit, limit); err == nil {
+		t.Fatal("over-limit body accepted, want error")
+	}
+}
+
+func TestAuthEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	emptyTokenHandler := httpapi.New(httpapi.Options{Token: ""})
+	res := doReq(t, emptyTokenHandler, http.MethodGet, "/v1/jobs?status=dead", testutil.ValidToken(), "", "")
 	got := decodeErr(t, res)
-	if res.StatusCode != http.StatusRequestEntityTooLarge || got.Code != "payload_too_large" {
-		t.Fatalf("body cap status=%d body=%+v (AT-UC10-03)", res.StatusCode, got)
+	if res.StatusCode != http.StatusUnauthorized || got.Code != "unauthorized" {
+		t.Fatalf("empty server token status=%d body=%+v", res.StatusCode, got)
+	}
+
+	fx := newFixture(t)
+	for _, header := range [...]string{"Bearer ", "Basic " + testutil.ValidToken(), testutil.ValidToken()} {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/jobs?status=dead", http.NoBody)
+		req.Header.Set("Authorization", header)
+		rec := httptest.NewRecorder()
+		fx.h.ServeHTTP(rec, req)
+		gotErr := decodeErr(t, rec.Result())
+		if rec.Code != http.StatusUnauthorized || gotErr.Code != "unauthorized" {
+			t.Fatalf("Authorization %q status=%d body=%+v", header, rec.Code, gotErr)
+		}
 	}
 }
 

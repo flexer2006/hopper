@@ -26,7 +26,6 @@ import (
 	"github.com/flexer2006/hopper/internal/query"
 	"github.com/flexer2006/hopper/internal/replay"
 	"github.com/flexer2006/hopper/internal/testutil"
-	"github.com/flexer2006/hopper/internal/testutil/persistmem"
 )
 
 type failingContractStore struct {
@@ -778,8 +777,6 @@ func TestOpenAPIHandlerResponsesContract(t *testing.T) {
 			}
 		}
 	}
-
-	_ = persistmem.New
 }
 
 func validateOpenAPISchema(t *testing.T, doc, schema map[string]any, val any) error {

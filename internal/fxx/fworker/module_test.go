@@ -222,17 +222,6 @@ func TestNewAppConsumeWithoutPublisherAcks(t *testing.T) { //nolint:paralleltest
 	}
 }
 
-func TestNewAppRelayLifecycle(t *testing.T) { //nolint:paralleltest // t.Setenv is process-wide
-	bindWorker(t)
-
-	st := frozenMemory()
-
-	err := testutil.StartStop(t.Context(), newTestWorkerApp(st))
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestNewAppStartStopCycles(t *testing.T) { //nolint:paralleltest // t.Setenv is process-wide
 	bindWorker(t)
 

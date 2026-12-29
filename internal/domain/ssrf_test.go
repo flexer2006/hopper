@@ -57,6 +57,11 @@ func TestAdmitTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	_, err = domain.AdmitTarget("https://123.example.com/hook")
+	if err != nil {
+		t.Fatalf("digit-prefixed hostname AdmitTarget() err = %v", err)
+	}
+
 	got, err := domain.AdmitTarget("http://8.8.8.8/hook")
 	if err != nil {
 		t.Fatalf("public IP AdmitTarget() err = %v", err)

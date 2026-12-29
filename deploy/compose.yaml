@@ -2,6 +2,7 @@ name: hopper
 
 x-hopper-common: &hopper-common
   image: hopper:${HOPPER_IMAGE_TAG:-local}
+  platform: linux/amd64
   restart: unless-stopped
   user: "65532:65532"
   read_only: true
@@ -27,6 +28,7 @@ x-hopper-common: &hopper-common
       condition: service_healthy
 
 x-infra-hardening: &infra-hardening
+  platform: linux/amd64
   restart: unless-stopped
   security_opt:
     - no-new-privileges:true
@@ -39,7 +41,7 @@ x-infra-hardening: &infra-hardening
 services:
   mongo:
     <<: *infra-hardening
-    image: mongo:9.0.4@sha256:0a914fea59146911ea5109112e93a7a2013d8f5c606aae12d86ad3c17b9df4ff
+    image: mongo:9.0.9@sha256:798193aa1672bb8afd04afd2d1cca5db88e9f2f4a269215e984fbb9ecebcdee5
     user: "999:999"
     cap_drop:
       - ALL
@@ -87,7 +89,7 @@ services:
 
   rabbitmq:
     <<: *infra-hardening
-    image: rabbitmq:4.4-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
+    image: rabbitmq:4.4.2-management-alpine@sha256:83234e1db7e689cc6cdc0bc1f2d05ca73262f172d5755964d02231332a996794
     hostname: rabbitmq
     entrypoint:
       - /bin/sh

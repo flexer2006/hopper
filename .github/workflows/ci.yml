@@ -47,13 +47,13 @@ jobs:
           go vet -tags=integration ./...
 
       - name: lint
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.16.0
           args: --timeout=5m
 
       - name: arch-lint
-        run: go run github.com/fe3dback/go-arch-lint@v1.19.2 check
+        run: go run github.com/fe3dback/go-arch-lint@v1.19.3 check
 
       - name: deadcode
         run: |
@@ -140,7 +140,7 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: docker-build
-        run: docker build -f deploy/go.Dockerfile .
+        run: docker build --platform=linux/amd64 -f deploy/go.Dockerfile .
 
   integration:
     name: integration
@@ -148,7 +148,7 @@ jobs:
     timeout-minutes: 20
     services:
       rabbitmq:
-        image: rabbitmq:4.4-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
+        image: rabbitmq:4.4.2-management-alpine@sha256:83234e1db7e689cc6cdc0bc1f2d05ca73262f172d5755964d02231332a996794
         env:
           RABBITMQ_DEFAULT_USER: hopper
           RABBITMQ_DEFAULT_PASS: ci_hopper_amqp_pass
@@ -176,8 +176,8 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          docker run -d --name hopper-ci-mongo -p 27017:27017 \
-            mongo:9.0.4@sha256:0a914fea59146911ea5109112e93a7a2013d8f5c606aae12d86ad3c17b9df4ff \
+          docker run -d --name hopper-ci-mongo -p 127.0.0.1:27017:27017 \
+            mongo:9.0.9@sha256:798193aa1672bb8afd04afd2d1cca5db88e9f2f4a269215e984fbb9ecebcdee5 \
             mongod --replSet rs0 --bind_ip_all
 
           for i in $(seq 1 60); do
@@ -216,7 +216,7 @@ jobs:
               docker logs hopper-ci-mongo 2>/dev/null || true
               echo "::endgroup::"
               echo "::group::RabbitMQ log"
-              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.4-management-alpine')" 2>/dev/null || true
+              docker logs "$(docker ps -q --filter 'ancestor=rabbitmq:4.4.2-management-alpine@sha256:83234e1db7e689cc6cdc0bc1f2d05ca73262f172d5755964d02231332a996794')" 2>/dev/null || true
               echo "::endgroup::"
             fi
             kill "${API_PID:-}" "${WORKER_PID:-}" 2>/dev/null || true

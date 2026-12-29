@@ -19,7 +19,7 @@ func (h *Handler) bearer(next http.Handler) http.Handler {
 		}
 
 		got, ok := parseBearer(vals[0])
-		if !ok || !tokenEqual(h.token, got) {
+		if !ok || !h.tokenMatches(got) {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", codeUnauthorized)
 
 			return
@@ -38,18 +38,17 @@ func parseBearer(header string) (string, bool) {
 	return token, true
 }
 
-func tokenEqual(want []byte, got string) bool {
-	if len(want) == 0 || got == "" {
+func (h *Handler) tokenMatches(got string) bool {
+	if !h.hasToken || got == "" {
 		return false
 	}
 
-	sumWant := sha256.Sum256(want)
 	sumGot := sha256.Sum256([]byte(got))
 
 	var eq bool
 
 	subtle.WithDataIndependentTiming(func() {
-		eq = subtle.ConstantTimeCompare(sumWant[:], sumGot[:]) == 1
+		eq = subtle.ConstantTimeCompare(h.tokenHash[:], sumGot[:]) == 1
 	})
 
 	return eq

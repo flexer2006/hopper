@@ -242,6 +242,75 @@ func TestClaimDuePipelineAndFilterStructure(t *testing.T) {
 	if len(andClause) != 2 {
 		t.Fatalf("$and len = %d, want 2", len(andClause))
 	}
+
+	dueClauseDoc, ok := andClause[0].(bson.D)
+	if !ok {
+		t.Fatalf("dueClause = %T, want bson.D", andClause[0])
+	}
+
+	dueOr := mustLookupArray(t, dueClauseDoc, "$or")
+	if len(dueOr) != 2 {
+		t.Fatalf("dueClause $or len = %d, want 2", len(dueOr))
+	}
+
+	nbClauseDoc, ok := dueOr[0].(bson.D)
+	if !ok {
+		t.Fatalf("nbClause = %T, want bson.D", dueOr[0])
+	}
+
+	nbExists := mustLookupDoc(t, nbClauseDoc, "not_before")
+	if val, _ := bsonLookup(t, nbExists, "$exists"); val != false {
+		t.Fatalf("dueClause not_before $exists = %v, want false", val)
+	}
+
+	dueExprDoc, ok := dueOr[1].(bson.D)
+	if !ok {
+		t.Fatalf("dueExprDoc = %T, want bson.D", dueOr[1])
+	}
+
+	dueExpr := mustLookupDoc(t, dueExprDoc, "$expr")
+	dueLte := mustLookupArray(t, dueExpr, "$lte")
+	if len(dueLte) != 2 || dueLte[0] != "$not_before" || dueLte[1] != "$$NOW" {
+		t.Fatalf("dueClause $lte = %+v", dueLte)
+	}
+
+	capClauseDoc, ok := andClause[1].(bson.D)
+	if !ok {
+		t.Fatalf("capClause = %T, want bson.D", andClause[1])
+	}
+
+	capExpr := mustLookupDoc(t, capClauseDoc, "$expr")
+	capLt := mustLookupArray(t, capExpr, "$lt")
+	if len(capLt) != 2 || capLt[0] != "$delivery_starts" {
+		t.Fatalf("ClaimDueFilter startCap $lt = %+v", capLt)
+	}
+
+	capAddDoc, ok := capLt[1].(bson.D)
+	if !ok {
+		t.Fatalf("capAdd = %T, want bson.D", capLt[1])
+	}
+
+	capAdd := mustLookupArray(t, capAddDoc, "$add")
+	if len(capAdd) != 2 || capAdd[0] != "$max_attempts" || capAdd[1] != domain.DeliveryStartsSlack {
+		t.Fatalf("ClaimDueFilter startCap $add = %+v", capAdd)
+	}
+
+	capFilter := persist.CapDeadFilter(testJobID)
+	capAnd := mustLookupArray(t, capFilter, "$and")
+	if len(capAnd) != 2 {
+		t.Fatalf("CapDeadFilter $and len = %d, want 2", len(capAnd))
+	}
+
+	capDeadDoc, ok := capAnd[1].(bson.D)
+	if !ok {
+		t.Fatalf("capDeadDoc = %T, want bson.D", capAnd[1])
+	}
+
+	capDeadExpr := mustLookupDoc(t, capDeadDoc, "$expr")
+	capDeadGte := mustLookupArray(t, capDeadExpr, "$gte")
+	if len(capDeadGte) != 2 || capDeadGte[0] != "$delivery_starts" {
+		t.Fatalf("CapDeadFilter startCap $gte = %+v", capDeadGte)
+	}
 }
 
 func TestMarkPublishedFilterAndPipelineStructure(t *testing.T) {
@@ -340,6 +409,13 @@ func TestFiltersCompareDirectionWithServerNow(t *testing.T) {
 	promote := persist.PromoteDueRetryFilter(testJobID, 2)
 	if intent, _ := bsonLookup(t, promote, "dispatch.intent"); intent != dispatch.IntentRetry {
 		t.Fatalf("PromoteDueRetryFilter intent = %v", intent)
+	}
+
+	replayFilter := persist.ReplayFilter(testJobID)
+	replayExpr := mustLookupDoc(t, replayFilter, "$expr")
+	replayLt := mustLookupArray(t, replayExpr, "$lt")
+	if len(replayLt) != 2 || replayLt[0] != "$replay_count" || replayLt[1] != domain.ReplayCap {
+		t.Fatalf("ReplayFilter $lt = %+v, want [$replay_count %d]", replayLt, domain.ReplayCap)
 	}
 }
 

@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -45,6 +46,34 @@ func TestJSONTooDeep(t *testing.T) {
 	shallow := []byte(`{"a":{"b":1}}`)
 	if httpapi.JSONTooDeep(shallow, 8) {
 		t.Fatal("shallow rejected")
+	}
+
+	if httpapi.JSONTooDeep([]byte(`{"a":{"b":1}}`), 2) {
+		t.Fatal("exact maxDepth rejected")
+	}
+
+	if !httpapi.JSONTooDeep([]byte(`{"a":{"b":1}}`), 1) {
+		t.Fatal("maxDepth+1 accepted")
+	}
+
+	if httpapi.JSONTooDeep([]byte(`[[1]]`), 2) {
+		t.Fatal("array at exact maxDepth rejected")
+	}
+
+	if !httpapi.JSONTooDeep([]byte(`[[1]]`), 1) {
+		t.Fatal("array at maxDepth+1 accepted")
+	}
+
+	if !httpapi.JSONTooDeep([]byte(`}`), 8) {
+		t.Fatal("unmatched closing brace accepted")
+	}
+
+	if !httpapi.JSONTooDeep([]byte(`{"a":"x\`), 8) {
+		t.Fatal("trailing backslash in string accepted")
+	}
+
+	if httpapi.JSONTooDeep([]byte(`{"a":"\"{{{"}`), 2) {
+		t.Fatal("escaped quote broke string skipping")
 	}
 
 	deep := []byte(`{"a":{"b":{"c":{"d":1}}}}`)
@@ -199,4 +228,20 @@ func TestRecoverer(t *testing.T) {
 	if res.StatusCode != http.StatusInternalServerError || got.Code != "internal_error" {
 		t.Fatalf("panic status=%d body=%+v", res.StatusCode, got)
 	}
+}
+
+func TestRecovererRePanicsAbortHandler(t *testing.T) {
+	t.Parallel()
+
+	defer func() {
+		rec := recover()
+		err, ok := rec.(error)
+		if !ok || !errors.Is(err, http.ErrAbortHandler) {
+			t.Fatalf("recover() = %v, want http.ErrAbortHandler", rec)
+		}
+	}()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/abort", http.NoBody)
+	rec := httptest.NewRecorder()
+	httpapi.RecovererWithPanic(nil, http.ErrAbortHandler).ServeHTTP(rec, req)
 }

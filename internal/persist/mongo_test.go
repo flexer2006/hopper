@@ -1,6 +1,7 @@
 package persist //nolint:testpackage // tests unexported mongoColl, driverColl seam, Store, and document helpers
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -934,5 +935,39 @@ func TestDocumentAttemptsAndDLQReason(t *testing.T) {
 
 	if rows := domainAttemptRows(doc.Attempts); len(rows) != 2 || rows[0].StatusCode != http.StatusNotFound {
 		t.Fatalf("domainAttemptRows = %+v", rows)
+	}
+}
+
+func TestMarshalPayloadRawMatchesBSONDriver(t *testing.T) {
+	t.Parallel()
+
+	for _, sample := range [...][]byte{
+		[]byte(`{}`),
+		[]byte(`{"k":"v","n":9007199254740993}`),
+		[]byte(`{"pad":"` + strings.Repeat("a", 503) + `"}`),
+	} {
+		got, err := marshalPayloadRaw(sample)
+		if err != nil {
+			t.Fatalf("marshalPayloadRaw() err = %v", err)
+		}
+
+		wantType, wantBytes, err := bson.MarshalValue(bson.Binary{
+			Subtype: bson.TypeBinaryGeneric,
+			Data:    sample,
+		})
+		if err != nil {
+			t.Fatalf("bson.MarshalValue() err = %v", err)
+		}
+
+		if got.Type != wantType || !bytes.Equal(got.Value, wantBytes) {
+			t.Fatalf(
+				"marshalPayloadRaw(%q) = (%v, %x), want (%v, %x)",
+				sample,
+				got.Type,
+				got.Value,
+				wantType,
+				wantBytes,
+			)
+		}
 	}
 }

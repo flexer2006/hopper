@@ -124,9 +124,8 @@ func TestRecovererLogsOmitAuthorizationATSEC09(t *testing.T) {
 	}
 
 	site, ok := ctxMap["panic_site"].(string)
-	if !ok || !strings.Contains(site, ":") ||
-		!strings.HasSuffix(site, ":69") && !strings.Contains(site, "export_test.go:") {
-		t.Fatalf("panic_site = %v, want file:line", ctxMap["panic_site"])
+	if !ok || !strings.HasPrefix(site, "export_test.go:") {
+		t.Fatalf("panic_site = %v, want export_test.go:<line>", ctxMap["panic_site"])
 	}
 
 	assertLogsOmitSecrets(t, logs.All(), canaryAuth, "Bearer")

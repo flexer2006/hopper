@@ -62,7 +62,7 @@ func (h *Handler) createJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.log.Info("job accepted", zapJobID(out.ID))
-	writeJSON(w, http.StatusAccepted, idBody{ID: out.ID})
+	writeIDJSON(w, http.StatusAccepted, out.ID)
 }
 
 func (h *Handler) listJobs(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +156,7 @@ func (h *Handler) replayJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) parseCreate(r *http.Request) ([]byte, enqueue.Record, error) {
-	raw, err := readCapped(r.Body, h.maxBody)
+	raw, err := readCapped(r.Body, h.maxBody, r.ContentLength)
 	if err != nil {
 		return nil, enqueue.Record{}, err
 	}
@@ -167,17 +167,12 @@ func (h *Handler) parseCreate(r *http.Request) ([]byte, enqueue.Record, error) {
 
 	var req createRequest
 
-	err = jsonv2.Unmarshal(
-		raw,
-		&req,
-		jsonv2.RejectUnknownMembers(true),
-		jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(unmarshalStrictIntPtr)),
-	)
+	err = jsonv2.Unmarshal(raw, &req, h.createUnmarshalOpts)
 	if err != nil {
 		return nil, enqueue.Record{}, errJSONSyntax
 	}
 
-	payload, err := boundPayload(req.Payload, h.maxPayload)
+	payload, err := boundPayload(req.Payload, h.maxPayload, true)
 	if err != nil {
 		return nil, enqueue.Record{}, err
 	}

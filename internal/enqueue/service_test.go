@@ -27,6 +27,8 @@ type recIntents struct {
 
 type failingInsertStore struct{ *persistmem.Store }
 
+type okInsertStore struct{}
+
 type staticExistingStore struct {
 	*persistmem.Store
 
@@ -156,6 +158,42 @@ func TestEnqueueRejects(t *testing.T) {
 	if !errors.Is(err, enqueue.ErrTooLarge) {
 		t.Fatalf("too large err = %v", err)
 	}
+
+	maxKey := strings.Repeat("k", 256)
+	out, err := svc.Enqueue(t.Context(), rec(maxKey, strings.Repeat("a", 64), "https://example.invalid/h"))
+	if err != nil || !out.Accepted {
+		t.Fatalf("max key len 256 err=%v out=%+v", err, out)
+	}
+
+	_, err = svc.Enqueue(t.Context(), rec(maxKey+"x", strings.Repeat("a", 64), "https://example.invalid/h"))
+	if !errors.Is(err, enqueue.ErrInvalid) {
+		t.Fatalf("key len 257 err = %v, want ErrInvalid", err)
+	}
+
+	const (
+		exactOverhead = 4096
+		maxEstimate   = 1 << 20
+	)
+	target := "https://example.invalid/h"
+	exactKey := "k-exact-size"
+	exactPayloadLen := maxEstimate - exactOverhead - len(target) - len(exactKey)
+	exactRec := rec(exactKey, strings.Repeat("d", 64), target)
+	exactRec.Payload = []byte(strings.Repeat("p", exactPayloadLen))
+	nopSvc := enqueue.NewService(&okInsertStore{}, stubPub{})
+	if _, err = nopSvc.Enqueue(t.Context(), exactRec); err != nil {
+		t.Fatalf("exact max estimate rejected: %v", err)
+	}
+
+	exactRec.Payload = append(exactRec.Payload, 'p')
+	if _, err = nopSvc.Enqueue(t.Context(), exactRec); !errors.Is(err, enqueue.ErrTooLarge) {
+		t.Fatalf("max estimate + 1 err = %v, want ErrTooLarge", err)
+	}
+}
+
+func (*okInsertStore) Insert(_ context.Context, _ enqueue.Record) error { return nil }
+
+func (*okInsertStore) ByProducerKey(_ context.Context, _ string) (enqueue.Existing, error) {
+	return enqueue.Existing{}, nil
 }
 
 func TestEnqueueNilPublisher(t *testing.T) {

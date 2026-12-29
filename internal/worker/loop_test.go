@@ -53,6 +53,12 @@ type seqHTTP struct {
 	n     atomic.Int32
 }
 
+type blockCtxHTTP struct {
+	started chan struct{}
+	release chan struct{}
+	ctxErr  atomic.Pointer[error]
+}
+
 type recordKeyHTTP struct {
 	keys []string
 	mu   sync.Mutex
@@ -820,6 +826,12 @@ func TestProcessMalformedBodies(t *testing.T) {
 		{name: "empty", body: nil},
 		{name: "short_job_id", body: []byte(`{"job_id":"aa"}`)},
 		{name: "trailing_bytes", body: []byte(`{"job_id":"` + testJobID + `"}0`)},
+		{name: "uppercase_id", body: []byte(`{"job_id":"AAAAAAAAAAAAAAAAAAAAAAAA"}`)},
+		{
+			name: "duplicate_job_id",
+			body: []byte(`{"job_id":"0123456789abcdef01234567","job_id":"abcdef0123456789abcdef01"}`),
+		},
+		{name: "invalid_utf8", body: []byte("{\"job_id\":\"\xff\"}")},
 	}
 
 	for _, tc := range cases {
@@ -857,15 +869,27 @@ func TestProcessGhostAuxFailLeavesUnacked(t *testing.T) {
 func TestProcessNilAuxiliary(t *testing.T) {
 	t.Parallel()
 
-	clk := newClock()
-	deliv := new(memDelivery{body: jobBody(t)})
-	wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
+	for _, tc := range [...]struct {
+		name string
+		body []byte
+	}{
+		{name: "ghost", body: jobBody(t)},
+		{name: "malformed", body: []byte(`{`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := wkr.Process(t.Context(), deliv); !errors.Is(err, worker.ErrAuxiliary) {
-		t.Fatalf("Process() err = %v, want %v", err, worker.ErrAuxiliary)
-	}
-	if deliv.acked.Load() {
-		t.Fatal("acked without auxiliary")
+			clk := newClock()
+			deliv := new(memDelivery{body: tc.body})
+			wkr := newWorker(t, newStore(clk), new(stubHTTP{code: http.StatusOK}), nil, new(recOutbox{}), clk, "w1")
+
+			if err := wkr.Process(t.Context(), deliv); !errors.Is(err, worker.ErrAuxiliary) {
+				t.Fatalf("Process() err = %v, want %v", err, worker.ErrAuxiliary)
+			}
+			if deliv.acked.Load() {
+				t.Fatal("acked without auxiliary")
+			}
+		})
 	}
 }
 
@@ -878,6 +902,20 @@ func TestProcessUnconfiguredReturnsErrUnconfigured(t *testing.T) {
 		var nilWorker *worker.Worker
 		if err := nilWorker.Process(t.Context(), new(memDelivery{})); !errors.Is(err, worker.ErrUnconfigured) {
 			t.Fatalf("Process() err = %v, want %v", err, worker.ErrUnconfigured)
+		}
+	})
+
+	t.Run("nil_message", func(t *testing.T) {
+		t.Parallel()
+
+		clk := newClock()
+		httpStub := new(stubHTTP{code: http.StatusOK})
+		wkr := newWorker(t, newStore(clk), httpStub, nil, new(recOutbox{}), clk, "w-nil")
+		if err := wkr.Process(t.Context(), nil); !errors.Is(err, worker.ErrUnconfigured) {
+			t.Fatalf("Process(nil) err = %v, want %v", err, worker.ErrUnconfigured)
+		}
+		if httpStub.n.Load() != 0 {
+			t.Fatalf("posts = %d, want 0", httpStub.n.Load())
 		}
 	})
 
@@ -1240,6 +1278,61 @@ func TestProcessAckFailAfterSuccessThenRedelivery(t *testing.T) {
 	}
 	if httpStub.n.Load() != 1 {
 		t.Fatalf("second POST after mongo success posts=%d (AT-CRASH-02)", httpStub.n.Load())
+	}
+}
+
+func (b *blockCtxHTTP) Post(ctx context.Context, _ deliver.HTTPRequest) (deliver.HTTPResult, error) {
+	close(b.started)
+	<-b.release
+
+	if err := ctx.Err(); err != nil {
+		b.ctxErr.Store(&err)
+
+		return deliver.HTTPResult{}, err
+	}
+
+	return deliver.HTTPResult{StatusCode: http.StatusOK}, nil
+}
+
+func TestRunWithoutCancelDrainsInFlight(t *testing.T) {
+	t.Parallel()
+
+	clk := newClock()
+	st := newStore(clk)
+	mustInsert(t, st, 3)
+
+	httpStub := &blockCtxHTTP{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	wkr := newWorker(t, st, httpStub, nil, new(recOutbox{}), clk, "w-drain")
+	deliv := new(memDelivery{body: jobBody(t)})
+	src := new(chanSource{ch: make(chan worker.Delivery, 1)})
+	src.ch <- deliv
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- wkr.Run(ctx, src)
+	}()
+
+	<-httpStub.started
+	cancel()
+	close(httpStub.release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("Run() err = %v, want nil", err)
+	}
+	if errPtr := httpStub.ctxErr.Load(); errPtr != nil {
+		t.Fatalf("in-flight HTTP saw canceled ctx: %v", *errPtr)
+	}
+	if !deliv.acked.Load() || deliv.nacked.Load() {
+		t.Fatalf("in-flight delivery acked=%v nacked=%v, want true/false", deliv.acked.Load(), deliv.nacked.Load())
+	}
+	if got := getJob(t, st); got.Status != domain.StatusSucceeded {
+		t.Fatalf("status = %s, want succeeded", got.Status)
 	}
 }
 

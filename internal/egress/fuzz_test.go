@@ -38,13 +38,23 @@ func FuzzAdmit(f *testing.F) {
 			t.Fatalf("scheme %s", parsed.Scheme)
 		}
 
+		_, admitErr := domain.AdmitTarget(raw)
+
 		host := parsed.Hostname()
 		ip, parseErr := netip.ParseAddr(host)
 		if parseErr != nil {
+			if admitErr != nil {
+				t.Fatalf("AdmitTarget(%q) rejected non-IP hostname: %v", raw, admitErr)
+			}
+
 			return
 		}
 
 		blocked := egress.Denied(ip)
+		if (admitErr != nil) != blocked {
+			t.Fatalf("AdmitTarget(%q) err=%v != Denied(%s)=%v", raw, admitErr, ip, blocked)
+		}
+
 		loop := ip.Unmap().IsLoopback() || ip.Unmap().IsLinkLocalUnicast()
 		if loop && !blocked {
 			t.Fatalf("loopback/link-local allowed: %s", raw)

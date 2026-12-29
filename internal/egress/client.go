@@ -118,13 +118,14 @@ func (c *Client) roundTrip(
 		return deliver.HTTPResult{}, fmt.Errorf("egress request: %w", err)
 	}
 
-	req.URL.Host = pin.String()
+	pinStr := pin.String()
+	req.URL.Host = pinStr
 	req.Host = parsed.Host
 	req.Header.Set("Idempotency-Key", domain.IdempotencyKey(in.JobID, in.Cycle, in.Attempt))
 	req.Header.Set("Content-Type", "application/json")
 
 	client := new(http.Client{
-		Transport:     c.transport(pin, serverName),
+		Transport:     c.transport(pin, pinStr, serverName),
 		CheckRedirect: rejectRedirect,
 	})
 
@@ -155,7 +156,7 @@ func (c *Client) roundTrip(
 	return res, nil
 }
 
-func (c *Client) transport(pin netip.AddrPort, serverName string) *http.Transport {
+func (c *Client) transport(pin netip.AddrPort, pinStr, serverName string) *http.Transport {
 	protos := new(http.Protocols)
 	protos.SetHTTP1(true)
 
@@ -173,14 +174,15 @@ func (c *Client) transport(pin netip.AddrPort, serverName string) *http.Transpor
 		TLSNextProto:          map[string]func(authority string, c *tls.Conn) http.RoundTripper{},
 		Protocols:             protos,
 		TLSClientConfig:       cfg,
-		DialContext:           c.pinDial(pin),
+		DialContext:           c.pinDial(pin, pinStr),
 		ResponseHeaderTimeout: c.requestTimeout(),
 	})
 }
 
-func (c *Client) pinDial(pin netip.AddrPort) func(context.Context, string, string) (net.Conn, error) {
-	want := pin.String()
-
+func (c *Client) pinDial(
+	pin netip.AddrPort,
+	want string,
+) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network != "tcp" && network != "tcp4" && network != "tcp6" {
 			return nil, errDialMismatch
@@ -190,13 +192,18 @@ func (c *Client) pinDial(pin netip.AddrPort) func(context.Context, string, strin
 			return nil, errDialMismatch
 		}
 
-		return c.dialTCP(ctx, network, pin)
+		return c.dialTCP(ctx, network, pin, want)
 	}
 }
 
-func (c *Client) dialTCP(ctx context.Context, network string, pin netip.AddrPort) (net.Conn, error) {
+func (c *Client) dialTCP(
+	ctx context.Context,
+	network string,
+	pin netip.AddrPort,
+	addr string,
+) (net.Conn, error) {
 	if c.dial != nil {
-		return c.dial(ctx, network, pin.String())
+		return c.dial(ctx, network, addr)
 	}
 
 	var dialer net.Dialer

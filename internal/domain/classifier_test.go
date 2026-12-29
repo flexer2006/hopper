@@ -22,6 +22,7 @@ func TestClassifyHTTP(t *testing.T) {
 		{code: 199, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
 		{code: http.StatusOK, outcome: domain.OutcomeSuccess},
 		{code: 299, outcome: domain.OutcomeSuccess},
+		{code: http.StatusMultipleChoices, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
 		{code: http.StatusMovedPermanently, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
 		{code: http.StatusNotFound, outcome: domain.OutcomeFailure, class: domain.ClassTerminalHTTP},
 		{code: http.StatusRequestTimeout, outcome: domain.OutcomeFailure, class: domain.ClassRetryable},

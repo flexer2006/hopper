@@ -545,7 +545,7 @@ func (d *jobDoc) dlqReason() string {
 		case domain.ClassNonRetryableLocal:
 			return string(domain.ClassNonRetryableLocal)
 		default:
-			return dlqReasonExhausted
+			break
 		}
 	}
 

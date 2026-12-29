@@ -3,6 +3,7 @@ package persist_test
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"strings"
 	"sync"
@@ -769,6 +770,21 @@ func TestOutcomeRecordsAttempts(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CommitOutcome() err = %v", err)
+	}
+
+	got, err := st.Get(t.Context(), testJobID)
+	if err != nil {
+		t.Fatalf("Get() err = %v", err)
+	}
+
+	if len(got.Attempts) != 1 {
+		t.Fatalf("Attempts len = %d, want 1", len(got.Attempts))
+	}
+
+	att := got.Attempts[0]
+	if att.Outcome != string(domain.OutcomeSuccess) || att.Cycle != 0 || att.Number != 1 ||
+		att.DurationMS != 3 || att.StatusCode != http.StatusOK {
+		t.Fatalf("recorded attempt = %+v, want success cycle=0 number=1 duration=3 status=200", att)
 	}
 }
 

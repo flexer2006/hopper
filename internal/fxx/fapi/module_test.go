@@ -108,20 +108,6 @@ func newTestAPIApp(st *persistmem.Store, enq ...enqueue.Store) *fx.App {
 	)
 }
 
-func TestNewAppRelayLifecycle(t *testing.T) {
-	bindAPI(t)
-	t.Setenv(platform.HTTPAddrEnv, "127.0.0.1:0")
-
-	st := persistmem.New(func() time.Time {
-		return time.Date(2000, time.January, 1, 0, 0, 0, 0, time.UTC)
-	}, 30*time.Second)
-
-	err := testutil.StartStop(t.Context(), newTestAPIApp(st))
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestNewAppStartStopCycles(t *testing.T) {
 	bindAPI(t)
 	t.Setenv(platform.HTTPAddrEnv, "127.0.0.1:0")

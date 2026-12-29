@@ -26,15 +26,15 @@ func TestLoadFileTokenLength(t *testing.T) {
 
 	dir := t.TempDir()
 	shortPath := filepath.Join(dir, "short.yaml")
-
-	writeErr := os.WriteFile(shortPath, []byte("api_token: short\n"), 0o600)
+	shortBody := "api_token: " + strings.Repeat("a", platform.MinAPITokenBytes-1) + "\n"
+	writeErr := os.WriteFile(shortPath, []byte(shortBody), 0o600)
 	if writeErr != nil {
 		t.Fatal(writeErr)
 	}
 
 	_, err := platform.LoadFile(shortPath)
 	if !errors.Is(err, platform.ErrAPIToken) {
-		t.Fatalf("LoadFile(short) err = %v, want ErrAPIToken", err)
+		t.Fatalf("LoadFile(31-byte token) err = %v, want ErrAPIToken", err)
 	}
 
 	token := testutil.ValidToken()
@@ -50,6 +50,35 @@ func TestLoadFileTokenLength(t *testing.T) {
 
 	if cfg.APIToken != token {
 		t.Fatalf("APIToken = %q", cfg.APIToken)
+	}
+}
+
+func TestLoadFileClaimLeaseBoundaryFR46(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	exactPath := filepath.Join(dir, "exact.yaml")
+	exactBody := testutil.MinimalYAML(testutil.ValidToken()) + "claim_lease: 25s\n"
+	if err := os.WriteFile(exactPath, []byte(exactBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := platform.LoadFile(exactPath)
+	if err != nil {
+		t.Fatalf("LoadFile(claim_lease == AttemptBudget) err = %v, want nil", err)
+	}
+	if cfg.ClaimLease != cfg.AttemptBudget() {
+		t.Fatalf("ClaimLease=%s AttemptBudget=%s, want equal", cfg.ClaimLease, cfg.AttemptBudget())
+	}
+
+	belowPath := filepath.Join(dir, "below.yaml")
+	belowBody := testutil.MinimalYAML(testutil.ValidToken()) + "claim_lease: 24999999999ns\n"
+	if err := os.WriteFile(belowPath, []byte(belowBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := platform.LoadFile(belowPath); !errors.Is(err, platform.ErrConfig) {
+		t.Fatalf("LoadFile(claim_lease < AttemptBudget) err = %v, want ErrConfig", err)
 	}
 }
 
@@ -123,11 +152,11 @@ func TestNewLogger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	syncErr := log.Sync()
-	if syncErr != nil {
-		t.Logf("logger.Sync: %v", syncErr)
+	if log == nil {
+		t.Fatal("NewLogger() returned nil logger")
 	}
+
+	platform.SyncLogger(log)
 
 	_, err = platform.NewLogger(new(platform.Config{LogLevel: "not-a-level"}))
 	if err == nil {

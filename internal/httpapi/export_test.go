@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"io"
 	"net/http"
 	"time"
 
@@ -60,6 +61,10 @@ func LimiterLRUEvicts(now func() time.Time) LRUState {
 
 func ClientIPForTest(r *http.Request, hops int) string { return clientIP(r, hops) }
 
+func ReadCapped(body io.Reader, limit int, contentLength int64) ([]byte, error) {
+	return readCapped(body, limit, contentLength)
+}
+
 func JSONTooDeep(raw []byte, maxDepth int) bool { return jsonTooDeep(raw, maxDepth) }
 
 func XFFHeader(header http.Header) string { return xffHeader(header) }
@@ -69,6 +74,10 @@ func XFFHop(header string, hops int) string { return xffHop(header, hops) }
 func RecovererForTest() http.Handler { return RecovererWithLog(nil) }
 
 func RecovererWithLog(log *zap.Logger) http.Handler {
+	return RecovererWithPanic(log, "test")
+}
+
+func RecovererWithPanic(log *zap.Logger, val any) http.Handler {
 	h := new(Handler)
 	if log == nil {
 		log = zap.NewNop()
@@ -77,6 +86,6 @@ func RecovererWithLog(log *zap.Logger) http.Handler {
 	h.log = log
 
 	return h.recoverer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
-		panic("test")
+		panic(val)
 	}))
 }

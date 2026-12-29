@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"crypto/sha256"
+	jsonv2 "encoding/json/v2"
 	"net/http"
 	"time"
 
@@ -13,19 +15,21 @@ import (
 )
 
 type Handler struct {
-	limit       *limiter
-	log         *zap.Logger
-	enqueue     *enqueue.Service
-	query       *query.Service
-	replay      *replay.Service
-	healthCache *healthState
-	token       []byte
-	checks      []Checker
-	writeBudget time.Duration
-	maxBody     int
-	maxPayload  int
-	maxDepth    int
-	xffHops     int
+	limit               *limiter
+	log                 *zap.Logger
+	enqueue             *enqueue.Service
+	query               *query.Service
+	replay              *replay.Service
+	healthCache         *healthState
+	createUnmarshalOpts jsonv2.Options
+	checks              []Checker
+	writeBudget         time.Duration
+	maxBody             int
+	maxPayload          int
+	maxDepth            int
+	xffHops             int
+	tokenHash           [sha256.Size]byte
+	hasToken            bool
 }
 
 type Options struct {
@@ -93,6 +97,8 @@ func New(opts Options) http.Handler {
 		burst = defaultRateBurst
 	}
 
+	tokenHash, hasToken := hashToken(opts.Token)
+
 	handler := new(Handler{
 		log:         log,
 		enqueue:     opts.Enqueue,
@@ -100,15 +106,32 @@ func New(opts Options) http.Handler {
 		replay:      opts.Replay,
 		limit:       newLimiter(rpm, burst, now),
 		healthCache: newHealthState(now),
+		createUnmarshalOpts: jsonv2.JoinOptions(
+			jsonv2.RejectUnknownMembers(true),
+			jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(unmarshalStrictIntPtr)),
+		),
 		writeBudget: writeBudget,
 		checks:      opts.Checks,
-		token:       []byte(opts.Token),
 		maxBody:     maxBody,
 		maxPayload:  maxPayload,
 		maxDepth:    maxDepth,
 		xffHops:     opts.TrustXFFHops,
+		tokenHash:   tokenHash,
+		hasToken:    hasToken,
 	})
 
+	return newRouter(handler)
+}
+
+func hashToken(token string) ([sha256.Size]byte, bool) {
+	if token == "" {
+		return [sha256.Size]byte{}, false
+	}
+
+	return sha256.Sum256([]byte(token)), true
+}
+
+func newRouter(handler *Handler) http.Handler {
 	mux := chi.NewRouter()
 	mux.Use(handler.recoverer)
 	mux.NotFound(func(w http.ResponseWriter, _ *http.Request) {

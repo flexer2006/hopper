@@ -28,6 +28,7 @@ type stubJobs struct {
 	pending      []dispatch.Intent
 	pendingCalls int
 	healingCalls int
+	pendingLimit int
 	mu           sync.Mutex
 	recoverOK    bool
 	allDeadlines bool
@@ -56,9 +57,10 @@ func (s *stubJobs) ListExpiredLeases(_ context.Context, _ int) ([]string, error)
 	return s.expired, s.leaseErr
 }
 
-func (s *stubJobs) ListPending(ctx context.Context, _ int) ([]dispatch.Intent, error) {
+func (s *stubJobs) ListPending(ctx context.Context, limit int) ([]dispatch.Intent, error) {
 	s.mu.Lock()
 	s.pendingCalls++
+	s.pendingLimit = limit
 	s.recordDeadline(ctx)
 	s.mu.Unlock()
 
@@ -95,6 +97,13 @@ func (s *stubJobs) snapshotRecovered() []string {
 	defer s.mu.Unlock()
 
 	return slices.Clone(s.recovered)
+}
+
+func (s *stubJobs) lastLimit() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.pendingLimit
 }
 
 func (s *stubJobs) recordDeadline(ctx context.Context) {

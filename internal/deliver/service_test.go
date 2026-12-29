@@ -108,6 +108,11 @@ func TestServiceUnconfigured(t *testing.T) {
 	if _, err := svc.Deliver(t.Context(), testJobID); !errors.Is(err, deliver.ErrUnconfigured) {
 		t.Fatalf("nil jobs err = %v", err)
 	}
+
+	noHTTP := deliver.NewService(&fakeJobs{}, nil, nil, nil, deliver.Config{})
+	if _, err := noHTTP.Deliver(t.Context(), testJobID); !errors.Is(err, deliver.ErrUnconfigured) {
+		t.Fatalf("nil http err = %v", err)
+	}
 }
 
 func TestServiceDeliverOutcomes(t *testing.T) {
@@ -204,7 +209,6 @@ func TestServiceDeliverOutcomes(t *testing.T) {
 		jobs := &fakeJobs{claimOut: baseClaimOut()}
 		client := &fakeHTTP{
 			res: deliver.HTTPResult{StatusCode: http.StatusServiceUnavailable},
-			err: io.ErrUnexpectedEOF,
 		}
 		svc := deliver.NewService(jobs, client, nil, nil, deliver.Config{})
 
@@ -219,6 +223,32 @@ func TestServiceDeliverOutcomes(t *testing.T) {
 
 		c := jobs.commits[0]
 		if c.Status != domain.StatusQueued || c.Queue != "jobs.delay.1s" || c.DelaySeconds != 1 {
+			t.Fatalf("commit = %+v", c)
+		}
+	})
+
+	t.Run("transport error routes to delay queue", func(t *testing.T) {
+		t.Parallel()
+
+		jobs := &fakeJobs{claimOut: baseClaimOut()}
+		client := &fakeHTTP{
+			res: deliver.HTTPResult{StatusCode: http.StatusServiceUnavailable},
+			err: io.ErrUnexpectedEOF,
+		}
+		svc := deliver.NewService(jobs, client, nil, nil, deliver.Config{})
+
+		res, err := svc.Deliver(t.Context(), testJobID)
+		if err != nil {
+			t.Fatalf("Deliver() err = %v", err)
+		}
+
+		if res.Outcome != string(domain.ClassRetryable) {
+			t.Fatalf("outcome = %q", res.Outcome)
+		}
+
+		c := jobs.commits[0]
+		if c.Status != domain.StatusQueued || c.Queue != "jobs.delay.1s" || c.DelaySeconds != 1 ||
+			c.Attempts[0].StatusCode != 0 {
 			t.Fatalf("commit = %+v", c)
 		}
 	})

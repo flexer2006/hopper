@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
 )
 
 //nolint:gochecknoglobals // immutable process-lifetime CIDR table
@@ -47,7 +48,12 @@ func AdmitTarget(raw string) (*url.URL, error) {
 		return nil, err
 	}
 
-	ip, err := netip.ParseAddr(parsed.Hostname())
+	host := parsed.Hostname()
+	if (host[0] < '0' || host[0] > '9') && strings.IndexByte(host, ':') < 0 {
+		return parsed, nil
+	}
+
+	ip, err := netip.ParseAddr(host)
 	if err != nil {
 		return parsed, nil //nolint:nilerr // hostname is not a literal IP; DNS SSRF is egress
 	}

@@ -11,7 +11,7 @@ func BenchmarkBoundPayload512(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(raw)))
 	for b.Loop() {
-		_, err := boundPayload(raw, defaultMaxPayloadBytes)
+		_, err := boundPayload(raw, defaultMaxPayloadBytes, false)
 		if err != nil {
 			b.Fatal(err)
 		}

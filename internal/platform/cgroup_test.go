@@ -100,14 +100,16 @@ func TestCalibrateMemoryLimitFromNaNRatio(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := platform.CalibrateMemoryLimitFrom(p, math.NaN())
-	if err != nil {
-		t.Fatalf("CalibrateMemoryLimitFrom(NaN) err = %v", err)
-	}
-
 	rawMax := float64(268435456)
 	want := int64(rawMax * 0.85)
-	if got != want {
-		t.Fatalf("CalibrateMemoryLimitFrom(NaN) = %d, want %d", got, want)
+	for _, badRatio := range [...]float64{math.NaN(), 1.0, 1.5} {
+		got, err := platform.CalibrateMemoryLimitFrom(p, badRatio)
+		if err != nil {
+			t.Fatalf("CalibrateMemoryLimitFrom(%v) err = %v", badRatio, err)
+		}
+
+		if got != want {
+			t.Fatalf("CalibrateMemoryLimitFrom(%v) = %d, want %d", badRatio, got, want)
+		}
 	}
 }

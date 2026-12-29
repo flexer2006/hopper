@@ -2,8 +2,10 @@ package persist
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json/jsontext"
 	"fmt"
+	"math"
 	"slices"
 	"time"
 
@@ -81,12 +83,24 @@ type PreparedInsert struct {
 	Base    JobBase
 }
 
-const dlqReasonExhausted = "attempts_exhausted"
+const (
+	dlqReasonExhausted = "attempts_exhausted"
+	bsonBinaryHeader   = 5
+)
 
-func validateJSONObject(data []byte) ([]byte, error) {
+func validateJSONObjectRaw(data []byte) ([]byte, error) {
 	trim := bytes.TrimSpace(data)
 	if len(trim) == 0 || trim[0] != '{' || !jsontext.Value(trim).IsValid() {
 		return nil, ErrPayload
+	}
+
+	return trim, nil
+}
+
+func validateJSONObject(data []byte) ([]byte, error) {
+	trim, err := validateJSONObjectRaw(data)
+	if err != nil {
+		return nil, err
 	}
 
 	return bytes.Clone(trim), nil
@@ -94,7 +108,7 @@ func validateJSONObject(data []byte) ([]byte, error) {
 
 func ValidatePayload(data []byte) ([]byte, error) {
 	if len(data) == 0 {
-		data = []byte("{}")
+		return []byte("{}"), nil
 	}
 
 	if len(data) > maxPayloadBytes {
@@ -168,15 +182,16 @@ func PrepareInsert(rec enqueue.Record, now time.Time) (PreparedInsert, error) {
 }
 
 func marshalPayloadRaw(trimmed []byte) (bson.RawValue, error) {
-	rawType, rawBytes, err := bson.MarshalValue(bson.Binary{
-		Subtype: bson.TypeBinaryGeneric,
-		Data:    trimmed,
-	})
-	if err != nil {
+	if len(trimmed) > math.MaxInt32 {
 		return bson.RawValue{}, ErrPayload
 	}
 
-	return bson.RawValue{Type: rawType, Value: rawBytes}, nil
+	buf := make([]byte, bsonBinaryHeader+len(trimmed))
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(trimmed))) //nolint:gosec // bounded by MaxInt32 check above
+	buf[4] = bson.TypeBinaryGeneric
+	copy(buf[bsonBinaryHeader:], trimmed)
+
+	return bson.RawValue{Type: bson.TypeBinary, Value: buf}, nil
 }
 
 func insertDoc(rec enqueue.Record, now time.Time) (jobDoc, error) {
@@ -277,16 +292,14 @@ func (d *jobDoc) querySummary() query.Job {
 }
 
 func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
-	var data []byte
-
 	switch raw.Type {
 	case bson.TypeBinary:
-		_, binary, ok := raw.BinaryOK()
+		_, binData, ok := raw.BinaryOK()
 		if !ok {
 			return nil, ErrPayload
 		}
 
-		data = binary
+		return validateJSONObject(binData)
 
 	case bson.TypeString:
 		str, ok := raw.StringValueOK()
@@ -294,7 +307,7 @@ func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
 			return nil, ErrPayload
 		}
 
-		data = []byte(str)
+		return validateJSONObjectRaw([]byte(str))
 
 	case bson.TypeEmbeddedDocument:
 		doc, ok := raw.DocumentOK()
@@ -307,13 +320,11 @@ func payloadJSON(raw bson.RawValue) (jsontext.Value, error) {
 			return nil, fmt.Errorf("%w: %w", ErrPayload, err)
 		}
 
-		data = extJSON
+		return validateJSONObjectRaw(extJSON)
 
 	default:
 		return nil, ErrPayload
 	}
-
-	return validateJSONObject(data)
 }
 
 func queryAttempts(rows []attemptDoc) []query.Attempt {
